@@ -18,6 +18,7 @@ const noopCast: CastValue = {
   target: null,
   casting: false,
   playing: false,
+  buffering: false,
   position: 0,
   duration: null,
   busy: false,
@@ -35,6 +36,8 @@ const noopCast: CastValue = {
   setVolume: async () => {},
   adjustVolume: async () => {},
   toggleMute: async () => {},
+  refreshDevices: async () => {},
+  openNativeDialog: async () => false,
 };
 
 export function CastProvider({ children }: { children: React.ReactNode }) {

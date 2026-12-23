@@ -7,7 +7,16 @@ import {
   useMediaStatus,
   useStreamPosition,
 } from "react-native-google-cast";
-import { resolveAudio } from "../../modules/youtube-engine";
+import { invalidateAudioCache, resolveAudio } from "../../modules/youtube-engine";
+import {
+  getCastDevices,
+  getCurrentCastDevice,
+  isCastBridgeAvailable,
+  selectCastDevice,
+  subscribeCastDevices,
+  triggerActiveCastScan,
+  type CastBridgeDevice,
+} from "../../modules/cast-bridge";
 import {
   castErrorCopy,
   castMediaInfo,
@@ -27,6 +36,7 @@ export interface CastValue {
   target: CastTarget | null;
   casting: boolean;
   playing: boolean;
+  buffering: boolean;
   position: number;
   duration: number | null;
   busy: boolean;
@@ -44,6 +54,8 @@ export interface CastValue {
   setVolume: (value: number) => Promise<void>;
   adjustVolume: (delta: number) => Promise<void>;
   toggleMute: () => Promise<void>;
+  refreshDevices?: () => Promise<void>;
+  openNativeDialog?: () => Promise<boolean>;
 }
 
 interface CastClient {
@@ -55,12 +67,27 @@ interface CastClient {
 
 interface CastSessionLike {
   client: CastClient;
-  getCastDevice: () => Promise<{ deviceId?: string | null; friendlyName?: string | null } | null>;
+  getCastDevice: () => Promise<{
+    deviceId?: string | null;
+    friendlyName?: string | null;
+    capabilities?: readonly string[];
+    modelName?: string | null;
+  } | null>;
   getVolume: () => Promise<number>;
   isMute: () => Promise<boolean>;
   setVolume: (volume: number) => void;
   setMute: (mute: boolean) => void;
 }
+
+interface SessionWaiterOptions {
+  timeoutMs?: number;
+  targetName?: string;
+  isGroup?: boolean;
+  previousDeviceId?: string | null;
+}
+
+const SINGLE_DEVICE_CONNECT_TIMEOUT_MS = 6000;
+const GROUP_CONNECT_TIMEOUT_MS = 15000;
 
 interface SessionWaiter {
   session: Promise<CastSessionLike | null>;
@@ -74,15 +101,25 @@ interface SessionWaiter {
  * the receiver announces its session while `startSession` is still resolving,
  * and an event that lands before the listener is attached would be lost.
  * `startSession` resolves when the route has been selected — the actual
- * session arrives later through `onSessionStarted` (or fails through
- * `onSessionStartFailed`) — while reading the session synchronously can see
- * `null` on a first connect and the OLD device on a switch, so the wait is
- * bounded and only accepts a session whose device actually matches.
+ * session arrives later through `onSessionStarted` (or `onSessionResumed`,
+ * or fails through `onSessionStartFailed`) — while reading the session
+ * synchronously can see `null` on a first connect and the OLD device on a
+ * switch, so the wait is bounded and only accepts a session whose device
+ * actually matches. Speaker groups get a longer timeout and accept a
+ * friendlyName match when Android reports the group leader's id.
  */
-function waitForSession(deviceId: string, timeoutMs = 6000): SessionWaiter {
-  const manager = CastContext.sessionManager;
+function waitForSession(
+  deviceId: string,
+  options: SessionWaiterOptions = {}
+): SessionWaiter {
+  const manager = CastContext.sessionManager as typeof CastContext.sessionManager & {
+    onSessionResumed?: (handler: (session: unknown) => void) => { remove: () => void };
+  };
+  const timeoutMs = options.timeoutMs ?? SINGLE_DEVICE_CONNECT_TIMEOUT_MS;
+  const targetNameLower = options.targetName?.trim().toLowerCase() ?? "";
   let settled = false;
   let startedSub: { remove: () => void } | null = null;
+  let resumedSub: { remove: () => void } | null = null;
   let failedSub: { remove: () => void } | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let resolveSession!: (session: CastSessionLike | null) => void;
@@ -95,18 +132,39 @@ function waitForSession(deviceId: string, timeoutMs = 6000): SessionWaiter {
     settled = true;
     if (timer) clearTimeout(timer);
     startedSub?.remove();
+    resumedSub?.remove();
     failedSub?.remove();
     resolveSession(next);
   };
 
   const matches = async (candidate: CastSessionLike | null): Promise<boolean> => {
     if (!candidate) return false;
+    let device: {
+      deviceId?: string | null;
+      friendlyName?: string | null;
+      capabilities?: readonly string[];
+      modelName?: string | null;
+    } | null = null;
     try {
-      const device = await candidate.getCastDevice();
-      return device?.deviceId?.trim() === deviceId;
+      device = await candidate.getCastDevice();
     } catch {
-      return false;
+      device = null;
     }
+    if (!device?.deviceId && isCastBridgeAvailable()) {
+      const bridgeCurrent = await getCurrentCastDevice().catch(() => null);
+      if (bridgeCurrent) device = bridgeCurrent;
+    }
+    const candId = device?.deviceId?.trim() ?? "";
+    if (candId === deviceId) return true;
+    if (
+      options.isGroup &&
+      targetNameLower &&
+      candId !== (options.previousDeviceId ?? "")
+    ) {
+      const candName = device?.friendlyName?.trim().toLowerCase() ?? "";
+      if (candName && candName === targetNameLower) return true;
+    }
+    return false;
   };
 
   // Register BEFORE the read: the receiver can start between the two, and
@@ -115,6 +173,11 @@ function waitForSession(deviceId: string, timeoutMs = 6000): SessionWaiter {
     const cast = next as unknown as CastSessionLike;
     void matches(cast).then((ok) => { if (ok) finish(cast); });
   });
+  resumedSub =
+    manager.onSessionResumed?.((next) => {
+      const cast = next as unknown as CastSessionLike;
+      void matches(cast).then((ok) => { if (ok) finish(cast); });
+    }) ?? null;
   failedSub = manager.onSessionStartFailed(() => finish(null));
   timer = setTimeout(() => finish(null), timeoutMs);
 
@@ -144,7 +207,10 @@ const CastContextValue = React.createContext<CastValue | null>(null);
  * the SAME track. It is read defensively and the guard falls back to the
  * track id when the receiver does not report it.
  */
-type CastMediaStatus = { mediaSessionId?: number | null };
+type CastMediaStatus = {
+  mediaSessionId?: number | null;
+  mediaInfo?: { streamDuration?: number | null } | null;
+};
 
 export function CastProvider({ children }: { children: React.ReactNode }) {
   const playback = usePlaybackCore();
@@ -152,13 +218,53 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
   const previousForCast = playback.previousForCast;
   const rawState = useCastState();
   const deviceList = useDevices();
-  const devices = React.useMemo(() => toTargets(deviceList), [deviceList]);
+  const [bridgeDevices, setBridgeDevices] = React.useState<CastBridgeDevice[] | null>(null);
+  const [manualDevices, setManualDevices] = React.useState<
+    { deviceId: string; friendlyName: string; capabilities?: readonly string[]; modelName?: string }[] | null
+  >(null);
+
+  // Subscribe to native Android MediaRouter discovery via CastBridge when
+  // available. Unlike react-native-google-cast's RNGCDiscoveryManager (which
+  // drops speaker groups once EXTRA_SESSION_ID attaches and uses passive
+  // callbacks), CastBridge keeps active route discovery alive and preserves
+  // Cast speaker groups alongside individual speakers.
+  React.useEffect(() => {
+    if (!isCastBridgeAvailable()) return;
+    let alive = true;
+    void getCastDevices().then((list) => {
+      if (alive && list) setBridgeDevices(list);
+    });
+    const unsub = subscribeCastDevices((list) => {
+      if (alive) setBridgeDevices(list);
+    });
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, []);
+
+  const devices = React.useMemo(() => {
+    if (bridgeDevices !== null && (bridgeDevices.length > 0 || deviceList.length === 0)) {
+      return toTargets(bridgeDevices);
+    }
+    if (manualDevices && manualDevices.length > 0) {
+      return toTargets([...manualDevices, ...deviceList]);
+    }
+    return toTargets(deviceList);
+  }, [bridgeDevices, deviceList, manualDevices]);
   const session = useCastSession();
   const position = useStreamPosition();
   const status = useMediaStatus();
   const playerState = status?.playerState ?? null;
   const idleReason = status?.idleReason ?? null;
-  const mediaSessionId = (status as CastMediaStatus | null)?.mediaSessionId ?? null;
+  const castStatus = status as CastMediaStatus | null;
+  const mediaSessionId = castStatus?.mediaSessionId ?? null;
+  const statusDuration =
+    typeof castStatus?.mediaInfo?.streamDuration === "number" &&
+    Number.isFinite(castStatus.mediaInfo.streamDuration) &&
+    castStatus.mediaInfo.streamDuration > 0
+      ? castStatus.mediaInfo.streamDuration
+      : null;
   const playbackPolicy = playback.policy;
   const playbackCurrent = playback.current;
   const pauseLocal = playback.pauseLocal;
@@ -169,6 +275,7 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
 
   const [target, setTarget] = React.useState<CastTarget | null>(null);
   const [track, setTrack] = React.useState<MediaTrack | null>(null);
+  const [resolvedDuration, setResolvedDuration] = React.useState<number | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [volume, setVolumeState] = React.useState(0.5);
@@ -177,6 +284,21 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
   const clientRef = React.useRef<CastClient | null>(null);
   const sessionRef = React.useRef<CastSessionLike | null>(null);
   const targetRef = React.useRef<CastTarget | null>(null);
+  const playerStateRef = React.useRef<string | null>(playerState);
+  const connectingRef = React.useRef(false);
+  const openedNativeDialogRef = React.useRef(false);
+  const playbackPolicyRef = React.useRef(playbackPolicy);
+  const playbackQueueRef = React.useRef(playback.queue);
+  const startCastRef = React.useRef<((next: MediaTrack) => Promise<void>) | null>(null);
+  const advanceRef = React.useRef<((auto: boolean) => Promise<void>) | null>(null);
+  /** Monotonic load token so stale async Cast resolves cannot overwrite newer track loads. */
+  const castLoadTokenRef = React.useRef(0);
+  /** Bounded consecutive auto-skips on Cast so a broken track does not halt a playlist. */
+  const castAutoSkipsRef = React.useRef(0);
+  /** Track id already retried once after a receiver `idle/error` status. */
+  const castErrorRetryTrackRef = React.useRef<string | null>(null);
+  /** Deduplicates repeated `idle/error` status ticks for the same track/session. */
+  const lastErrorRef = React.useRef<string | null>(null);
   /** The last known receiver level, read by rapid nudges before a re-render. */
   const volumeRef = React.useRef(0.5);
   const mutedRef = React.useRef(false);
@@ -224,6 +346,18 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
   React.useEffect(() => {
     playbackCurrentRef.current = playbackCurrent;
   }, [playbackCurrent]);
+
+  React.useEffect(() => {
+    playerStateRef.current = playerState;
+  }, [playerState]);
+
+  React.useEffect(() => {
+    playbackPolicyRef.current = playbackPolicy;
+  }, [playbackPolicy]);
+
+  React.useEffect(() => {
+    playbackQueueRef.current = playback.queue;
+  }, [playback.queue]);
 
   /**
    * The track the last teardown already parked.
@@ -282,23 +416,55 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
       clientRef.current = session.client as unknown as CastClient;
       sessionRef.current = session as unknown as CastSessionLike;
       void hydrateAudio(sessionRef.current);
-      // A session restored at mount (the app was backgrounded, the receiver
-      // kept playing) never passed through `connect`: hydrate its target so
-      // the sink is installed and the tablet is silent.
-      if (targetRef.current) return;
+      // Always read the session's device so both restored sessions at mount
+      // AND dynamic speaker-group changes from Android's native Cast dialog
+      // keep the target badge/name accurate.
+      const hadTargetBefore = targetRef.current !== null;
       let cancelled = false;
       void (async () => {
         try {
-          const device = await (session as unknown as CastSessionLike).getCastDevice();
+          let device = await (session as unknown as CastSessionLike)
+            .getCastDevice()
+            .catch(() => null);
+          if (!device?.deviceId && isCastBridgeAvailable()) {
+            device = await getCurrentCastDevice().catch(() => null);
+          }
           const id = device?.deviceId?.trim();
           const name = device?.friendlyName?.trim();
-          if (cancelled || !id || !name || targetRef.current) return;
-          const hydrated = { id, name };
+          if (cancelled || !id || !name) return;
+          const modelName = device?.modelName?.trim();
+          const isGroup = Boolean(
+            device?.capabilities?.includes("MultizoneGroup") ||
+              (modelName && /group/i.test(modelName))
+          );
+          const hydrated: CastTarget = { id, name };
+          if (isGroup) hydrated.isGroup = true;
+          if (modelName) hydrated.modelName = modelName;
+          const prev = targetRef.current;
+          if (
+            prev &&
+            prev.id === hydrated.id &&
+            prev.name === hydrated.name &&
+            Boolean(prev.isGroup) === Boolean(hydrated.isGroup)
+          ) {
+            return;
+          }
           targetRef.current = hydrated;
           setTarget(hydrated);
           // The sink effect pauses local and drops the lock screen; pausing
-          // here too means a restored session is silent immediately.
+          // here too means a restored or native-dialog session is silent immediately.
           pauseLocal();
+          if (
+            !hadTargetBefore &&
+            !connectingRef.current &&
+            openedNativeDialogRef.current &&
+            !trackRef.current &&
+            playbackCurrentRef.current &&
+            !isContentHidden(playbackCurrentRef.current, playbackPolicyRef.current)
+          ) {
+            openedNativeDialogRef.current = false;
+            void startCastRef.current?.(playbackCurrentRef.current);
+          }
         } catch {
           // A restored session that cannot name its device stays targetless;
           // the sheet can still connect again.
@@ -306,9 +472,17 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
       })();
       return () => { cancelled = true; };
     }
+    if (connectingRef.current) {
+      // Switching from one speaker to another (or to a speaker group like
+      // Downstairs) briefly ends the old Cast session before the new one
+      // starts. Let `connect` own the transition instead of clearing refs
+      // or parking local audio mid-handoff.
+      return;
+    }
     clientRef.current = null;
     sessionRef.current = null;
     targetRef.current = null;
+    openedNativeDialogRef.current = false;
     volumeEpochRef.current += 1;
     // A session can end before its last load ever reached the surface (the
     // receiver rejected it), so the local `track` is not the only thing worth
@@ -320,6 +494,7 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
     if (!ended) {
       setTarget(null);
       setTrack(null);
+      setResolvedDuration(null);
       return;
     }
     // A cast session ended with a track chosen: park the local player on that
@@ -332,6 +507,7 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
       if (cancelled) return;
       setTarget(null);
       setTrack(null);
+      setResolvedDuration(null);
     })();
     return () => {
       cancelled = true;
@@ -342,6 +518,11 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
     async (id: string): Promise<boolean> => {
       const chosen = devices.find((device) => device.id === id) ?? null;
       if (!chosen) return false;
+      const previousDeviceId = targetRef.current?.id ?? null;
+      connectingRef.current = true;
+      castLoadTokenRef.current += 1;
+      castAutoSkipsRef.current = 0;
+      castErrorRetryTrackRef.current = null;
       setBusy(true);
       setError(null);
       let opened = false;
@@ -350,29 +531,68 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
         // Subscribe and arm the bounded wait BEFORE starting: on the tablet
         // the receiver announces its session while `startSession` is still
         // resolving, and that event must not be missed.
-        waiter = waitForSession(chosen.id);
-        opened = await CastContext.sessionManager.startSession(id);
-        if (!opened) throw new Error("session not started");
-        // `startSession` resolves when the route is selected; the SDK session
-        // arrives later. Wait for the session that names THIS device — never
-        // accept the old one on a switch.
-        const current = await waiter.session;
+        waiter = waitForSession(chosen.id, {
+          timeoutMs: chosen.isGroup
+            ? GROUP_CONNECT_TIMEOUT_MS
+            : SINGLE_DEVICE_CONNECT_TIMEOUT_MS,
+          targetName: chosen.name,
+          isGroup: chosen.isGroup,
+          previousDeviceId,
+        });
+        let current: CastSessionLike | null = null;
+        if (isCastBridgeAvailable()) {
+          const bridgeRes = await selectCastDevice(chosen.id, chosen.name);
+          if (bridgeRes?.status === "already_connected") {
+            opened = true;
+            const existing = (await CastContext.sessionManager
+              .getCurrentCastSession()
+              .catch(() => null)) as unknown as CastSessionLike | null;
+            if (existing?.client) {
+              waiter.cancel();
+              current = existing;
+            } else {
+              current = await waiter.session;
+            }
+          } else if (
+            bridgeRes?.status === "selecting" ||
+            bridgeRes?.status === "switching" ||
+            bridgeRes?.status === "reselecting"
+          ) {
+            opened = true;
+            current = await waiter.session;
+          } else {
+            opened = await CastContext.sessionManager.startSession(id);
+            if (!opened) throw new Error("session not started");
+            current = await waiter.session;
+          }
+        } else {
+          opened = await CastContext.sessionManager.startSession(id);
+          if (!opened) throw new Error("session not started");
+          // `startSession` resolves when the route is selected; the SDK session
+          // arrives later. Wait for the session that names THIS device — never
+          // accept the old one on a switch.
+          current = await waiter.session;
+        }
         if (!current?.client) throw new Error("session unavailable");
         // The receiver owns the sound from here: silence the tablet at once,
         // without waiting for the sink effect (and without `toggle`, which
         // would route through the sink and reload the receiver).
         pauseLocal();
-        const switched = targetRef.current?.id !== chosen.id;
+        const switched = previousDeviceId !== chosen.id;
         // A newer session owns the amplifier now: invalidate any read still
         // in flight for the previous one, then hydrate without blocking the
         // sheet (the session effect covers a late arrival too).
         volumeEpochRef.current += 1;
+        hadSessionRef.current = true;
         clientRef.current = current.client;
         sessionRef.current = current;
         targetRef.current = chosen;
         setTarget(chosen);
         void hydrateAudio(current);
-        if (switched) setTrack(null);
+        if (switched) {
+          setTrack(null);
+          setResolvedDuration(null);
+        }
         return true;
       } catch {
         // Every failure path settles the waiter and removes its listeners,
@@ -386,30 +606,38 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
           await CastContext.sessionManager.endCurrentSession(true).catch(() => {});
         }
         volumeEpochRef.current += 1;
+        hadSessionRef.current = false;
         clientRef.current = null;
         sessionRef.current = null;
         targetRef.current = null;
         setTarget(null);
         setTrack(null);
+        setResolvedDuration(null);
         setError(castErrorCopy(chosen.name));
         return false;
       } finally {
+        connectingRef.current = false;
         setBusy(false);
       }
     },
     [devices, hydrateAudio, pauseLocal]
   );
 
-  const startCast = React.useCallback(
-    async (next: MediaTrack) => {
+  const loadOnCast = React.useCallback(
+    async (next: MediaTrack, opts?: { autoAdvance?: boolean }): Promise<boolean> => {
       const client = clientRef.current;
       if (!client) {
         setError("Choose a device to cast to.");
-        return;
+        return false;
       }
       if (isContentHidden(next, playbackPolicy)) {
         setError("This track isn't available to cast.");
-        return;
+        return false;
+      }
+      const token = ++castLoadTokenRef.current;
+      if (!opts?.autoAdvance) {
+        castAutoSkipsRef.current = 0;
+        castErrorRetryTrackRef.current = null;
       }
       // A new cast load arms the park guard again: a later Stop must park
       // even when it lands on the same track id as the previous one.
@@ -417,8 +645,36 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
       setBusy(true);
       setError(null);
       try {
-        const resolved = await resolveAudio(next.id);
+        if (typeof invalidateAudioCache === "function") {
+          invalidateAudioCache(next.id);
+        }
+        let resolved = await resolveAudio(next.id).catch(async () => {
+          if (typeof invalidateAudioCache === "function") {
+            invalidateAudioCache(next.id);
+          }
+          return resolveAudio(next.id);
+        });
+        if (!resolved?.url) {
+          if (typeof invalidateAudioCache === "function") {
+            invalidateAudioCache(next.id);
+          }
+          resolved = await resolveAudio(next.id);
+        }
+        if (token !== castLoadTokenRef.current || clientRef.current !== client) {
+          return false;
+        }
+        if (!resolved?.url) {
+          throw new Error("empty_stream_url");
+        }
         await client.loadMedia({ mediaInfo: castMediaInfo(next, resolved), autoplay: true });
+        if (token !== castLoadTokenRef.current) return false;
+        setResolvedDuration(
+          typeof resolved?.durationSeconds === "number" &&
+            Number.isFinite(resolved.durationSeconds) &&
+            resolved.durationSeconds > 0
+            ? resolved.durationSeconds
+            : null
+        );
         // The tablet never plays this track, so its local start path cannot
         // record it. Record after the load actually landed, exactly once.
         await recordHistory(next).catch(() => {});
@@ -428,14 +684,30 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
         // loading so the stale IDLE/FINISHED status cannot fire twice.
         lastFinishedRef.current = `${mediaSessionIdRef.current ?? "none"}:${next.id}`;
         setTrack(next);
+        return true;
       } catch {
+        if (token !== castLoadTokenRef.current) return false;
         setError(castErrorCopy(targetRef.current?.name ?? "that device"));
+        return false;
       } finally {
-        setBusy(false);
+        if (token === castLoadTokenRef.current) {
+          setBusy(false);
+        }
       }
     },
     [playbackPolicy, recordHistory]
   );
+
+  const startCast = React.useCallback(
+    async (next: MediaTrack) => {
+      await loadOnCast(next);
+    },
+    [loadOnCast]
+  );
+
+  React.useEffect(() => {
+    startCastRef.current = startCast;
+  }, [startCast]);
 
   /**
    * While a session is LIVE (connected, even if idle) every start path in
@@ -458,12 +730,42 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   React.useEffect(() => {
-    const action = castStatusAction(
-      status ? { playerState: status.playerState, idleReason: status.idleReason } : null
-    );
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- the media status is external; an idle error must surface
-    if (action === "error") setError("The cast stopped. Try again.");
-  }, [status]);
+    if (playerState === "playing") {
+      castAutoSkipsRef.current = 0;
+      castErrorRetryTrackRef.current = null;
+    }
+    const action = castStatusAction({ playerState, idleReason });
+    if (action === "none") {
+      lastErrorRef.current = null;
+      return;
+    }
+    if (action !== "error") return;
+
+    const activeTrack = trackRef.current;
+    if (playbackQueueRef.current.length > 1 && activeTrack && clientRef.current) {
+      const errKey = `${mediaSessionId ?? "none"}:${activeTrack.id}`;
+      if (lastErrorRef.current === errKey) return;
+      lastErrorRef.current = errKey;
+
+      if (castErrorRetryTrackRef.current !== activeTrack.id) {
+        castErrorRetryTrackRef.current = activeTrack.id;
+        void loadOnCast(activeTrack, { autoAdvance: true }).then((ok) => {
+          if (!ok && clientRef.current && castAutoSkipsRef.current < 3) {
+            castAutoSkipsRef.current += 1;
+            void advanceRef.current?.(true);
+          }
+        });
+        return;
+      }
+      if (castAutoSkipsRef.current < 3) {
+        castErrorRetryTrackRef.current = null;
+        castAutoSkipsRef.current += 1;
+        void advanceRef.current?.(true);
+        return;
+      }
+    }
+    setError("The cast stopped. Try again.");
+  }, [idleReason, loadOnCast, mediaSessionId, playerState]);
 
   React.useEffect(() => {
     if (!track) return;
@@ -488,6 +790,7 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
       // Clear the surface only once the denial actually stopped the cast.
       setTrack(null);
       setTarget(null);
+      setResolvedDuration(null);
     })();
     return () => {
       cancelled = true;
@@ -495,6 +798,9 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
   }, [playbackPolicy, track]);
 
   const disconnect = React.useCallback(async () => {
+    castLoadTokenRef.current += 1;
+    castAutoSkipsRef.current = 0;
+    castErrorRetryTrackRef.current = null;
     setBusy(true);
     setError(null);
     volumeEpochRef.current += 1;
@@ -510,6 +816,7 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
       targetRef.current = null;
       setTarget(null);
       setTrack(null);
+      setResolvedDuration(null);
     } catch {
       setError("Couldn't stop casting. Try again.");
     } finally {
@@ -517,10 +824,58 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
     }
   }, [parkOnce, playbackCurrent, track]);
 
-  const play = React.useCallback(
-    () => guarded(async () => { await clientRef.current?.play(); }),
-    [guarded]
-  );
+  const play = React.useCallback(async () => {
+    if (playerStateRef.current === "idle" && trackRef.current) {
+      await startCast(trackRef.current);
+      return;
+    }
+    await guarded(async () => {
+      await clientRef.current?.play();
+    });
+  }, [guarded, startCast]);
+
+  const refreshDevices = React.useCallback(async () => {
+    try {
+      if (isCastBridgeAvailable()) {
+        const active = await triggerActiveCastScan(10_000);
+        if (Array.isArray(active)) {
+          setBridgeDevices(active);
+          return;
+        }
+      }
+      const dm = (
+        CastContext as typeof CastContext & {
+          discoveryManager?: {
+            getDevices?: () => Promise<
+              { deviceId: string; friendlyName: string; capabilities?: readonly string[]; modelName?: string }[]
+            >;
+          };
+        }
+      ).discoveryManager;
+      const found = await dm?.getDevices?.();
+      if (Array.isArray(found)) {
+        setManualDevices(found);
+      }
+    } catch {
+      // Discovery refresh is best-effort.
+    }
+  }, []);
+
+  const openNativeDialog = React.useCallback(async (): Promise<boolean> => {
+    const show = (
+      CastContext as typeof CastContext & { showCastDialog?: () => Promise<boolean> }
+    ).showCastDialog;
+    if (typeof show !== "function") return false;
+    openedNativeDialogRef.current = true;
+    try {
+      const shown = await show();
+      if (!shown) openedNativeDialogRef.current = false;
+      return Boolean(shown);
+    } catch {
+      openedNativeDialogRef.current = false;
+      return false;
+    }
+  }, []);
 
   const pause = React.useCallback(
     () => guarded(async () => { await clientRef.current?.pause(); }),
@@ -562,12 +917,37 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
    */
   const advance = React.useCallback(
     async (auto: boolean) => {
-      const next = advanceForCast(auto);
-      if (!next) return;
-      await startCast(next);
+      if (!auto) {
+        const next = advanceForCast(false);
+        if (!next) return;
+        await loadOnCast(next, { autoAdvance: false });
+        return;
+      }
+      // Auto-advance on Cast: if a track fails to resolve or load, retry it
+      // once with a fresh URL, then skip up to 3 consecutive failing tracks
+      // so a single broken song never stalls a playlist.
+      let attempts = 0;
+      let lastAttemptedId: string | null = null;
+      while (attempts <= 3) {
+        const next = advanceForCast(true);
+        if (!next || next.id === lastAttemptedId) return;
+        lastAttemptedId = next.id;
+        let ok = await loadOnCast(next, { autoAdvance: true });
+        if (!ok && clientRef.current) {
+          ok = await loadOnCast(next, { autoAdvance: true });
+        }
+        if (ok || !clientRef.current) return;
+        if (castAutoSkipsRef.current >= 3) return;
+        castAutoSkipsRef.current += 1;
+        attempts += 1;
+      }
     },
-    [advanceForCast, startCast]
+    [advanceForCast, loadOnCast]
   );
+
+  React.useEffect(() => {
+    advanceRef.current = advance;
+  }, [advance]);
 
   /**
    * The receiver's own amplifier, set to an absolute level.
@@ -628,6 +1008,7 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const playing = status?.playerState === "playing";
+  const buffering = status?.playerState === "buffering" || status?.playerState === "loading";
 
   /**
    * A receiver that finishes a track advances the queue ONCE.
@@ -660,8 +1041,9 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
       target,
       casting: track !== null,
       playing,
+      buffering,
       position: position ?? 0,
-      duration: track?.durationSeconds ?? null,
+      duration: statusDuration ?? resolvedDuration ?? track?.durationSeconds ?? null,
       busy,
       error,
       volume,
@@ -677,6 +1059,8 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
       setVolume,
       adjustVolume,
       toggleMute,
+      refreshDevices,
+      openNativeDialog,
     }),
     [
       rawState,
@@ -684,7 +1068,10 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
       target,
       track,
       playing,
+      buffering,
       position,
+      statusDuration,
+      resolvedDuration,
       busy,
       error,
       volume,
@@ -700,6 +1087,8 @@ export function CastProvider({ children }: { children: React.ReactNode }) {
       setVolume,
       adjustVolume,
       toggleMute,
+      refreshDevices,
+      openNativeDialog,
     ]
   );
 

@@ -427,3 +427,34 @@ it("busy disables the volume bar and mute, and interacting makes no call", async
   expect(adjustVolume).not.toHaveBeenCalled();
   expect(toggleMute).not.toHaveBeenCalled();
 });
+
+it("renders speaker group badge, calls startCast directly on idle connected target, and opens native Cast dialog", async () => {
+  const openNativeDialog = jest.fn(async () => true);
+  mockCast = {
+    ...idleCast(),
+    devices: [
+      { id: "grp", name: "Whole Home", isGroup: true, modelName: "Google Cast Group" },
+      { id: "tv", name: "Living Room" },
+    ],
+    target: { id: "grp", name: "Whole Home", isGroup: true },
+    casting: false,
+    openNativeDialog,
+  };
+  const { getByTestId, getByText } = render(<CastControl track={track} />, { wrapper: wrap });
+  fireEvent.press(getByTestId("cast-open"));
+
+  expect(getByTestId("cast-group-badge-grp")).toBeTruthy();
+  expect(getByText("Group")).toBeTruthy();
+  expect(getByText("Plays on all grouped speakers together")).toBeTruthy();
+
+  await act(async () => {
+    fireEvent.press(getByTestId("cast-device-grp"));
+  });
+  expect(mockConnect).not.toHaveBeenCalled();
+  expect(mockStartCast).toHaveBeenCalledWith(track);
+
+  await act(async () => {
+    fireEvent.press(getByTestId("cast-native-dialog"));
+  });
+  expect(openNativeDialog).toHaveBeenCalledTimes(1);
+});

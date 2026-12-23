@@ -245,4 +245,78 @@ class MusicSearchTest {
       MusicSearch.reasonFor(IOException("innertube_search_http_403"))
     )
   }
+
+  @Test
+  fun `greyed-out unavailable tracks are skipped`() {
+    val greyed = JsonParser.`object`().from(
+      """{"musicItemRendererDisplayPolicy":"MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT",
+          "playlistItemData":{"videoId":"abcdefghijk"},
+          "flexColumns":[
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Unavailable Song"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"},{"text":" • "},{"text":"Artist"}]}}}
+          ]}"""
+    )
+    assertNull(MusicSearch.trackFrom(greyed))
+  }
+
+  @Test
+  fun `videoId falls back to overlay play button endpoint`() {
+    val song = JsonParser.`object`().from(
+      """{"overlay":{"musicItemThumbnailOverlayRenderer":{"content":{"musicPlayButtonRenderer":{"playNavigationEndpoint":{"watchEndpoint":{"videoId":"ovl12345678"}}}}}},
+          "flexColumns":[
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Overlay Song"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"},{"text":" • "},{"text":"Adele"}]}}}
+          ]}"""
+    )
+    val track = MusicSearch.trackFrom(song)
+    assertNotNull(track)
+    assertEquals("ovl12345678", track!!["id"])
+  }
+
+  @Test
+  fun `artistOf ignores play counts and years`() {
+    val song = JsonParser.`object`().from(
+      """{"playlistItemData":{"videoId":"abc12345678"},
+          "flexColumns":[
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Hit Song"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"},{"text":" • "},{"text":"1B plays"},{"text":" • "},{"text":"2025"}]}}}
+          ]}"""
+    )
+    val track = MusicSearch.extractTrack(song, fallbackArtist = "Bad Bunny", requireTrackKind = true)
+    assertNotNull(track)
+    assertEquals("Bad Bunny", track!!["artist"])
+  }
+
+  @Test
+  fun `parseRichSearch extracts Song top card while still dropping Video cards`() {
+    val songCard = JsonParser.`object`().from(
+      """{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+        {"musicCardShelfRenderer":{
+          "title":{"runs":[{"text":"Thriller","navigationEndpoint":{"watchEndpoint":{"videoId":"thrill12345"}}}]},
+          "subtitle":{"runs":[{"text":"Song • Michael Jackson • 5:57"}]},
+          "contents":[]
+        }}
+      ]}}}}]}}}"""
+    )
+    val richSong = MusicSearch.parseRichSearch(songCard, 10)
+    val tracks = richSong["tracks"] as List<Map<*, *>>
+    assertEquals(1, tracks.size)
+    assertEquals("thrill12345", tracks[0]["id"])
+    assertEquals("Thriller", tracks[0]["title"])
+    assertEquals("Michael Jackson", tracks[0]["artist"])
+    assertEquals(357L, tracks[0]["durationSeconds"])
+    assertEquals(false, tracks[0]["explicit"])
+
+    val videoCard = JsonParser.`object`().from(
+      """{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+        {"musicCardShelfRenderer":{
+          "title":{"runs":[{"text":"Concert Video","navigationEndpoint":{"watchEndpoint":{"videoId":"video123456"}}}]},
+          "subtitle":{"runs":[{"text":"Video • Channel • 1M views"}]},
+          "contents":[]
+        }}
+      ]}}}}]}}}"""
+    )
+    val richVideo = MusicSearch.parseRichSearch(videoCard, 10)
+    assertTrue((richVideo["tracks"] as List<*>).isEmpty())
+  }
 }

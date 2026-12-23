@@ -186,6 +186,17 @@ jest.mock("./modules/youtube-engine", () => ({
   artworkBlurred: jest.fn(async () => null),
 }));
 
+// expo-cast-bridge: native Android MediaRouter helper is unavailable in jsdom.
+// Individual tests override these when asserting CastBridge integration.
+jest.mock("./modules/cast-bridge", () => ({
+  isCastBridgeAvailable: jest.fn(() => false),
+  getCastDevices: jest.fn(async () => null),
+  triggerActiveCastScan: jest.fn(async () => null),
+  selectCastDevice: jest.fn(async () => null),
+  getCurrentCastDevice: jest.fn(async () => null),
+  subscribeCastDevices: jest.fn(() => () => {}),
+}));
+
 beforeEach(() => {
   try {
     const { clearWidgetMemoryCache } = require("./src/home/widgets/data");

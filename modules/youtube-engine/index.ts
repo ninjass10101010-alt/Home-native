@@ -218,7 +218,7 @@ export function subscribeStreamFormat(
 }
 
 const AUDIO_CACHE_LIMIT = 50;
-const STREAM_EXPIRY_SAFETY_MS = 60 * 1000;
+const STREAM_EXPIRY_SAFETY_MS = 2 * 60 * 1000;
 
 interface CachedStream {
   audio: ResolvedAudio;
@@ -233,8 +233,11 @@ async function resolveAudioInternal(
   id: string
 ): Promise<{ raw: ResolvedAudio; entry: CachedStream | null }> {
   const cached = audioCache.get(id);
-  if (cached && cached.expiresAt > Date.now() + STREAM_EXPIRY_SAFETY_MS) {
-    return { raw: cached.audio, entry: cached };
+  if (cached) {
+    if (cached.expiresAt > Date.now() + STREAM_EXPIRY_SAFETY_MS) {
+      return { raw: cached.audio, entry: cached };
+    }
+    audioCache.delete(id);
   }
   const existing = inFlightAudio.get(id);
   if (existing) return existing;
@@ -414,11 +417,18 @@ export async function browseArtist(browseId: string): Promise<ArtistProfile | nu
           : [],
         explicitKnown: typeof raw.explicitKnown === "boolean" ? raw.explicitKnown : false,
       };
-      if (artistCache.size >= BROWSE_CACHE_LIMIT) {
-        const oldest = artistCache.keys().next().value;
-        if (oldest !== undefined) artistCache.delete(oldest);
+      const hasArtistContent =
+        profile.topSongs.length > 0 ||
+        profile.albums.length > 0 ||
+        profile.singles.length > 0 ||
+        profile.playlists.length > 0;
+      if (hasArtistContent) {
+        if (artistCache.size >= BROWSE_CACHE_LIMIT) {
+          const oldest = artistCache.keys().next().value;
+          if (oldest !== undefined) artistCache.delete(oldest);
+        }
+        artistCache.set(key, { profile, expiresAt: Date.now() + BROWSE_CACHE_TTL_MS });
       }
-      artistCache.set(key, { profile, expiresAt: Date.now() + BROWSE_CACHE_TTL_MS });
       return profile;
     } catch {
       return null;
@@ -455,11 +465,13 @@ export async function browseCollection(browseId: string): Promise<MusicCollectio
         tracks: Array.isArray(raw.tracks) ? (raw.tracks as MediaTrack[]) : [],
         explicitKnown: typeof raw.explicitKnown === "boolean" ? raw.explicitKnown : false,
       };
-      if (collectionCache.size >= BROWSE_CACHE_LIMIT) {
-        const oldest = collectionCache.keys().next().value;
-        if (oldest !== undefined) collectionCache.delete(oldest);
+      if (collection.tracks.length > 0) {
+        if (collectionCache.size >= BROWSE_CACHE_LIMIT) {
+          const oldest = collectionCache.keys().next().value;
+          if (oldest !== undefined) collectionCache.delete(oldest);
+        }
+        collectionCache.set(key, { collection, expiresAt: Date.now() + BROWSE_CACHE_TTL_MS });
       }
-      collectionCache.set(key, { collection, expiresAt: Date.now() + BROWSE_CACHE_TTL_MS });
       return collection;
     } catch {
       return null;
@@ -472,6 +484,19 @@ export async function browseCollection(browseId: string): Promise<MusicCollectio
   } finally {
     inFlightCollection.delete(key);
   }
+}
+
+/**
+ * Drops a cached resolved audio stream URL (or all cached stream URLs when
+ * omitted) so Cast loads and retry paths always fetch a fresh signed URL.
+ */
+export function invalidateAudioCache(id?: string): void {
+  if (typeof id === "string") {
+    const key = id.trim();
+    if (key) audioCache.delete(key);
+    return;
+  }
+  audioCache.clear();
 }
 
 /**

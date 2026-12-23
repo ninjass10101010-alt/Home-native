@@ -5,6 +5,8 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { fireEvent, render, waitFor } from "@testing-library/react-native";
 import { ThemeProvider } from "../src/theme/ThemeProvider";
 import { MusicPlayer } from "../src/music/MusicPlayer";
+import { PlaylistDetailModal } from "../src/music/MusicLibraryModals";
+import { musicTokensFor } from "../src/theme/music-tokens";
 import type { ArtistProfile, MediaTrack, MusicCollectionDetail } from "../src/music/types";
 
 jest.mock("@react-native-async-storage/async-storage", () =>
@@ -170,6 +172,8 @@ jest.mock("../src/music/playback", () => ({
     addDenied: jest.fn(),
     removeDenied: jest.fn(),
     stopAndClear: jest.fn(),
+    unlockMusicParent: jest.fn(async () => {}),
+    lockMusicParent: jest.fn(),
   }),
 }));
 
@@ -456,5 +460,111 @@ describe("Rich Artist/Album/Playlist Search & Composio YouTube Account Sync", ()
     const { findByTestId, queryByTestId } = render(<MusicPlayer />, { wrapper: wrap });
     await findByTestId("music-family-mixes-shelf");
     expect(queryByTestId("music-yt-connect-open")).toBeNull();
+  });
+
+  it("shows honest error and Retry button when loading an album fails", async () => {
+    mockBrowseCollection
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(ALBUM_DETAIL);
+
+    const { findByTestId, getByTestId, findByText } = render(<MusicPlayer />, { wrapper: wrap });
+    fireEvent.changeText(getByTestId("music-search-input"), "Vicente Fernandez");
+    fireEvent.press(getByTestId("music-search-submit"));
+
+    fireEvent.press(await findByTestId("music-search-album-MPREb_ckLfEPIIv5v"));
+    expect(await findByText("Couldn't load tracks for this album or playlist.")).toBeTruthy();
+
+    fireEvent.press(await findByTestId("music-collection-retry"));
+    await waitFor(() => expect(mockBrowseCollection).toHaveBeenCalledTimes(2));
+    fireEvent.press(await findByTestId("music-collection-play-all"));
+    expect(mockPlay).toHaveBeenCalledWith(ALBUM_DETAIL.tracks[0], ALBUM_DETAIL.tracks);
+  });
+
+  it("does not reopen a collection modal when closed before browseCollection resolves", async () => {
+    let resolveLater!: (val: MusicCollectionDetail | null) => void;
+    mockBrowseCollection.mockImplementationOnce(
+      () => new Promise<MusicCollectionDetail | null>((res) => { resolveLater = res; })
+    );
+
+    const { findByTestId, getByTestId, getByLabelText, queryByTestId } = render(<MusicPlayer />, { wrapper: wrap });
+    fireEvent.changeText(getByTestId("music-search-input"), "Vicente Fernandez");
+    fireEvent.press(getByTestId("music-search-submit"));
+
+    fireEvent.press(await findByTestId("music-search-album-MPREb_ckLfEPIIv5v"));
+    expect(await findByTestId("music-collection-modal")).toBeTruthy();
+
+    fireEvent.press(getByLabelText("Dismiss"));
+    await waitFor(() => expect(queryByTestId("music-collection-modal")).toBeNull());
+
+    resolveLater(ALBUM_DETAIL);
+    await waitFor(() => expect(mockBrowseCollection).toHaveBeenCalledTimes(1));
+    expect(queryByTestId("music-collection-modal")).toBeNull();
+  });
+
+  it("falls back to search tracks when browseArtist returns empty topSongs", async () => {
+    mockBrowseArtist.mockResolvedValue({
+      ...ARTIST_PROFILE,
+      topSongs: [],
+    });
+
+    const { findByTestId, getByTestId } = render(<MusicPlayer />, { wrapper: wrap });
+    fireEvent.changeText(getByTestId("music-search-input"), "Vicente Fernandez");
+    fireEvent.press(getByTestId("music-search-submit"));
+
+    fireEvent.press(await findByTestId("music-search-hero-open"));
+    expect(await findByTestId("music-artist-modal")).toBeTruthy();
+
+    await waitFor(() =>
+      expect(getByTestId("music-artist-modal-play").props.accessibilityState?.disabled).toBeFalsy()
+    );
+    fireEvent.press(getByTestId("music-artist-modal-play"));
+    expect(mockPlay).toHaveBeenCalledWith(CLEAN_SONG_1, [CLEAN_SONG_1]);
+  });
+
+  it("shows Unlock Parent Mode affordance when a kid opens an album whose tracks are all hidden by filter", async () => {
+    mockIsParent = false;
+    mockBrowseCollection.mockResolvedValueOnce({
+      ...ALBUM_DETAIL,
+      tracks: [EXPLICIT_TRACK],
+    });
+
+    const { findByTestId, getByTestId } = render(<MusicPlayer />, { wrapper: wrap });
+    fireEvent.changeText(getByTestId("music-search-input"), "Vicente Fernandez");
+    fireEvent.press(getByTestId("music-search-submit"));
+
+    fireEvent.press(await findByTestId("music-search-album-MPREb_ckLfEPIIv5v"));
+    expect(await findByTestId("music-collection-modal")).toBeTruthy();
+    expect(await findByTestId("music-collection-parent-unlock")).toBeTruthy();
+  });
+
+  it("shows honest kid-safe filter notice and Unlock Parent Mode in PlaylistDetailModal when all tracks are hidden", () => {
+    const onUnlock = jest.fn();
+    const { getByTestId, getByText } = render(
+      <PlaylistDetailModal
+        visible
+        playlist={{
+          id: "pl-1",
+          name: "Adult Mix",
+          emoji: "🔥",
+          tracks: [],
+          hiddenTrackCount: 4,
+          createdAt: 1,
+          updatedAt: 1,
+        }}
+        tokens={musicTokensFor("light", false)}
+        onPlayAll={jest.fn()}
+        onShuffle={jest.fn()}
+        onPlayTrack={jest.fn()}
+        onRemoveTrack={jest.fn()}
+        onDeletePlaylist={jest.fn()}
+        onOpenParentUnlock={onUnlock}
+        onClose={jest.fn()}
+      />,
+      { wrapper: wrap }
+    );
+
+    expect(getByText("Songs in this playlist are hidden by the kid-safe filter.")).toBeTruthy();
+    fireEvent.press(getByTestId("music-playlist-parent-unlock"));
+    expect(onUnlock).toHaveBeenCalledTimes(1);
   });
 });

@@ -87,6 +87,8 @@ export interface FamilyPlaylist {
   name: string;
   emoji: string;
   tracks: MediaTrack[];
+  /** Number of tracks currently hidden by the active kid-safe/deny policy (in-memory only). */
+  hiddenTrackCount?: number;
   createdAt: number;
   updatedAt: number;
 }

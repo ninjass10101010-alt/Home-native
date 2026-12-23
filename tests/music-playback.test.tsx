@@ -39,7 +39,9 @@ jest.mock("@react-native-async-storage/async-storage", () =>
  */
 let mockResolveGate: Promise<void> | null = null;
 
+const mockInvalidateAudio = jest.fn();
 jest.mock("../modules/youtube-engine", () => ({
+  invalidateAudioCache: (id?: string) => mockInvalidateAudio(id),
   resolveAudio: async (id: string) => {
     const gate = mockResolveGate;
     mockResolveGate = null;
@@ -109,14 +111,16 @@ const KID = { id: "c1", name: "Kid", role: "child", emoji: "🐯", color: "green
 const PARENT = { id: "p1", name: "Rebecca (Mom)", role: "parent", emoji: "🐱", color: "green" };
 
 function Probe() {
-  const { current, queue, play, playQueueAt, addToQueue, downloadCurrent, policy, denylist, addDenied, removeDenied, stopAndClear, unlockMusicParent } = usePlayback();
+  const { current, queue, play, playQueueAt, addToQueue, downloadCurrent, policy, denylist, addDenied, removeDenied, stopAndClear, unlockMusicParent, lockMusicParent, playlists, createPlaylist } = usePlayback();
   return (
     <>
       <Text testID="title">{current?.title ?? "none"}</Text>
       <Text testID="queue">{queue.map((t) => t.id).join(",") || "empty"}</Text>
       <Text testID="unlock-parent" onPress={() => void unlockMusicParent?.("1234")}>unlock parent</Text>
+      <Text testID="lock-parent" onPress={() => lockMusicParent?.()}>lock parent</Text>
       <Text testID="play-pair" onPress={() => void play(clean, [clean, explicit])}>play pair</Text>
       <Text testID="play-triple" onPress={() => void play(clean, [clean, explicit, third])}>play triple</Text>
+      <Text testID="play-clean-triple" onPress={() => void play(clean, [clean, denied, third])}>play clean triple</Text>
       <Text testID="play-bad" onPress={() => void play(explicit)}>play bad</Text>
       <Text testID="add-bad" onPress={() => addToQueue(explicit)}>add bad</Text>
       <Text testID="play-queue-at-bad" onPress={() => void playQueueAt([clean, explicit], 1)}>play queue at bad</Text>
@@ -124,6 +128,10 @@ function Probe() {
       <Text testID="play-denied" onPress={() => void play(denied)}>play denied</Text>
       <Text testID="play-denied-pair" onPress={() => void play(clean, [clean, denied])}>play denied pair</Text>
       <Text testID="stop-and-clear" onPress={() => stopAndClear?.()}>stop and clear</Text>
+      <Text testID="create-mixed-pl" onPress={() => createPlaylist?.("Mix", "🎉", [clean, explicit])}>create mixed pl</Text>
+      <Text testID="playlists-meta">
+        {(playlists ?? []).map((p) => `${p.name}:${p.tracks.length}:${p.hiddenTrackCount ?? 0}`).join("|")}
+      </Text>
       {/* The policy's normalized deny-list terms — the rule every surface reads. */}
       <Text testID="policy-denied">{(policy?.denied ?? []).join("|")}</Text>
       <Text testID="denylist">{(denylist ?? []).map((e: { term: string }) => e.term).join("|")}</Text>
@@ -515,6 +523,125 @@ describe("stopAndClear", () => {
     
     expect(getByTestId("title").props.children).toBe("none");
     expect(getByTestId("queue").props.children).toBe("empty");
+  });
+});
+
+describe("reliability fixes", () => {
+  it("invalidates cache and retries resolveAudio once on failure", async () => {
+    mockInvalidateAudio.mockClear();
+    mockResolve
+      .mockRejectedValueOnce(new Error("expired"))
+      .mockResolvedValueOnce({
+        url: "https://rr1---sn-test.googlevideo.com/fresh",
+        mimeType: "audio/mp4",
+        contentLength: 1024,
+        durationSeconds: 120,
+        expiresAt: 0,
+      });
+
+    const { getByTestId } = render(tree());
+    await act(async () => { getByTestId("play-pair").props.onPress(); });
+    await waitFor(() =>
+      expect(mockReplace).toHaveBeenCalledWith({ uri: "https://rr1---sn-test.googlevideo.com/fresh" })
+    );
+    expect(mockInvalidateAudio).toHaveBeenCalledWith("clean11111");
+    expect(mockResolve).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores stale in-flight resolve after stopAndClear", async () => {
+    let release!: () => void;
+    mockResolveGate = new Promise<void>((res) => { release = res; });
+    mockReplace.mockClear();
+
+    const { getByTestId } = render(tree());
+    await act(async () => { getByTestId("play-pair").props.onPress(); });
+    await act(async () => { getByTestId("stop-and-clear").props.onPress(); });
+    await act(async () => { release(); await Promise.resolve(); });
+
+    expect(mockReplace).not.toHaveBeenCalled();
+    expect(getByTestId("title").props.children).toBe("none");
+  });
+
+  it("reloads once on ExoPlayer status.error and auto-skips to next track if retry also fails", async () => {
+    const { getByTestId, rerender } = render(tree());
+    await act(async () => { getByTestId("play-clean-triple").props.onPress(); });
+    await waitFor(() => expect(getByTestId("title").props.children).toBe("Clean Song"));
+    mockInvalidateAudio.mockClear();
+    mockResolve.mockClear();
+
+    // First ExoPlayer runtime error (e.g. 403 on signed googlevideo URL): cache-bust and reload once.
+    mockStatus = { ...mockStatus, error: "Source error: 403" };
+    await act(async () => { rerender(tree()); });
+    await waitFor(() => expect(mockInvalidateAudio).toHaveBeenCalledWith("clean11111"));
+    await waitFor(() => expect(mockResolve).toHaveBeenCalledWith("clean11111"));
+    expect(getByTestId("title").props.children).toBe("Clean Song");
+
+    // Stale error still on screen before ExoPlayer emits error: null must NOT cascade-skip.
+    await act(async () => { rerender(tree()); });
+    expect(getByTestId("title").props.children).toBe("Clean Song");
+
+    // Native clears error on replace, then hits error again on the retried track -> auto-skip.
+    mockStatus = { ...mockStatus, error: null };
+    await act(async () => { rerender(tree()); });
+    mockStatus = { ...mockStatus, error: "Source error: 403 again" };
+    await act(async () => { rerender(tree()); });
+    await waitFor(() => expect(getByTestId("title").props.children).toBe("Till I Collapse"));
+    expect(mockResolve).toHaveBeenCalledWith("den11111111");
+  });
+
+  it("does not double-advance on stale didJustFinish after a 0ms resolve until didJustFinish resets", async () => {
+    const { getByTestId, rerender } = render(tree());
+    await act(async () => { getByTestId("play-clean-triple").props.onPress(); });
+    await waitFor(() => expect(getByTestId("title").props.children).toBe("Clean Song"));
+
+    mockStatus = { ...mockStatus, didJustFinish: true };
+    await act(async () => { rerender(tree()); });
+    await waitFor(() => expect(getByTestId("title").props.children).toBe("Till I Collapse"));
+
+    // Native hasn't emitted didJustFinish: false yet — must NOT skip to Third Song.
+    await act(async () => { rerender(tree()); });
+    expect(getByTestId("title").props.children).toBe("Till I Collapse");
+    expect(mockResolve).not.toHaveBeenCalledWith("thr11111111");
+
+    // Once native resets didJustFinish to false and finishes track 2, advance to track 3.
+    mockStatus = { ...mockStatus, didJustFinish: false, playing: true };
+    await act(async () => { rerender(tree()); });
+    mockStatus = { ...mockStatus, didJustFinish: true, playing: false };
+    await act(async () => { rerender(tree()); });
+    await waitFor(() => expect(getByTestId("title").props.children).toBe("Third Song"));
+  });
+
+  it("auto-skips an unresolvable track during playlist auto-advance", async () => {
+    mockResolve.mockImplementation(async (id: string) => {
+      if (id === "den11111111") throw new Error("region_locked");
+      return {
+        url: `https://rr1---sn-test.googlevideo.com/${id}`,
+        mimeType: "audio/mp4",
+        contentLength: 1024,
+        durationSeconds: 120,
+        expiresAt: 0,
+      };
+    });
+
+    const { getByTestId, rerender } = render(tree());
+    await act(async () => { getByTestId("play-clean-triple").props.onPress(); });
+    await waitFor(() => expect(getByTestId("title").props.children).toBe("Clean Song"));
+
+    mockStatus = { ...mockStatus, didJustFinish: true };
+    await act(async () => { rerender(tree()); });
+    await waitFor(() => expect(getByTestId("title").props.children).toBe("Third Song"));
+  });
+
+  it("reports hiddenTrackCount on visiblePlaylists when kid-safe filter hides tracks", async () => {
+    mockMember = PARENT;
+    const { getByTestId } = render(tree());
+    await settle();
+    await act(async () => { getByTestId("unlock-parent").props.onPress(); });
+    await act(async () => { getByTestId("create-mixed-pl").props.onPress(); });
+    expect(getByTestId("playlists-meta").props.children).toBe("Mix:2:0");
+
+    await act(async () => { getByTestId("lock-parent").props.onPress(); });
+    expect(getByTestId("playlists-meta").props.children).toBe("Mix:1:1");
   });
 });
 

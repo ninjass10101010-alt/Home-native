@@ -1,13 +1,38 @@
 import React from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import { useTheme } from "../theme/ThemeProvider";
 import { hapticTap } from "../theme/haptics";
+import { mix } from "../theme/mix";
 import { musicTokensFor } from "../theme/music-tokens";
+import { TYPOGRAPHY } from "../theme/tokens";
 import { Modal } from "../ui/Modal";
 import { CastVolume } from "./CastVolume";
 import { useCast } from "./CastProvider";
 import { MusicIcon } from "./MusicIcons";
 import type { MediaTrack } from "./types";
+
+let NativeCastButton: React.ComponentType<{
+  style?: object;
+  tintColor?: string;
+  pointerEvents?: "none" | "auto" | "box-none" | "box-only";
+}> | null = null;
+if (Platform.OS !== "web") {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports -- optional native host button required for showCastDialog on Android
+    const mod = require("react-native-google-cast") as {
+      CastButton?: React.ComponentType<{
+        style?: object;
+        tintColor?: string;
+        pointerEvents?: "none" | "auto" | "box-none" | "box-only";
+      }>;
+    };
+    if (typeof mod?.CastButton === "function" || (mod?.CastButton && typeof mod.CastButton === "object")) {
+      NativeCastButton = mod.CastButton;
+    }
+  } catch {
+    NativeCastButton = null;
+  }
+}
 
 export interface CastControlProps {
   track: MediaTrack | null;
@@ -36,6 +61,10 @@ export function CastControl({ track }: CastControlProps) {
     if (busy) return;
     setWorking(true);
     try {
+      if (cast.target?.id === id && track && !cast.casting) {
+        await cast.startCast(track);
+        return;
+      }
       const connected = await cast.connect(id);
       if (connected && track) await cast.startCast(track);
     } catch {
@@ -43,6 +72,16 @@ export function CastControl({ track }: CastControlProps) {
       // provider method escape through `void`.
     } finally {
       setWorking(false);
+    }
+  };
+
+  const openGroupDialog = async () => {
+    if (busy || !cast.openNativeDialog) return;
+    setOpen(false);
+    try {
+      await cast.openNativeDialog();
+    } catch {
+      // Best-effort handoff to Android's native Cast dialog.
     }
   };
 
@@ -63,6 +102,15 @@ export function CastControl({ track }: CastControlProps) {
 
   return (
     <>
+      {NativeCastButton ? (
+        <View
+          pointerEvents="none"
+          importantForAccessibility="no-hide-descendants"
+          style={{ width: 1, height: 1, opacity: 0, position: "absolute" }}
+        >
+          <NativeCastButton style={{ width: 1, height: 1 }} />
+        </View>
+      ) : null}
       <Pressable
         testID="cast-open"
         accessibilityRole="button"
@@ -75,6 +123,7 @@ export function CastControl({ track }: CastControlProps) {
         }
         onPress={() => {
           hapticTap();
+          void cast.refreshDevices?.();
           setOpen(true);
         }}
         style={{
@@ -175,12 +224,17 @@ export function CastControl({ track }: CastControlProps) {
           ) : (
             cast.devices.map((device) => {
               const connected = cast.target?.id === device.id;
+              const isGroup = device.isGroup === true;
               return (
                 <Pressable
                   key={device.id}
                   testID={`cast-device-${device.id}`}
                   accessibilityRole="button"
-                  accessibilityLabel={`Cast to ${device.name}`}
+                  accessibilityLabel={
+                    isGroup
+                      ? `Cast to speaker group ${device.name}`
+                      : `Cast to ${device.name}`
+                  }
                   accessibilityState={{ disabled: busy, selected: connected }}
                   disabled={busy}
                   onPress={() => {
@@ -190,6 +244,7 @@ export function CastControl({ track }: CastControlProps) {
                   style={{
                     minHeight: 76,
                     paddingHorizontal: 22,
+                    paddingVertical: 12,
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 16,
@@ -200,17 +255,46 @@ export function CastControl({ track }: CastControlProps) {
                   }}
                 >
                   <MusicIcon
-                    name={connected ? "speaker" : "cast"}
+                    name={connected || isGroup ? "speaker" : "cast"}
                     size={22}
-                    color={connected ? tokens.accent : tokens.label}
-                    filled={connected}
+                    color={connected || isGroup ? tokens.accent : tokens.label}
+                    filled={connected || isGroup}
                   />
-                  <Text
-                    numberOfLines={1}
-                    style={{ flex: 1, color: tokens.label, fontSize: 20, fontWeight: "600" }}
-                  >
-                    {device.name}
-                  </Text>
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={{ flexShrink: 1, color: tokens.label, fontSize: 20, fontWeight: "600" }}
+                      >
+                        {device.name}
+                      </Text>
+                      {isGroup ? (
+                        <View
+                          testID={`cast-group-badge-${device.id}`}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 2,
+                            borderRadius: 999,
+                            borderWidth: 1,
+                            borderColor: tokens.accent,
+                            backgroundColor: mix(tokens.accent, tokens.sheet, 18),
+                          }}
+                        >
+                          <Text style={{ color: tokens.label, fontSize: TYPOGRAPHY.label.fontSize, fontWeight: "700" }}>
+                            Group
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    {isGroup ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{ color: tokens.label3, fontSize: TYPOGRAPHY.label.fontSize }}
+                      >
+                        Plays on all grouped speakers together
+                      </Text>
+                    ) : null}
+                  </View>
                   {connected ? (
                     <View
                       style={{
@@ -229,6 +313,49 @@ export function CastControl({ track }: CastControlProps) {
               );
             })
           )}
+
+          {!unavailable && cast.devices.length > 1 ? (
+            <Text
+              style={{
+                color: tokens.label3,
+                fontSize: TYPOGRAPHY.label.fontSize,
+                lineHeight: TYPOGRAPHY.label.lineHeight,
+              }}
+            >
+              Tip: Pick a Speaker Group to play everywhere in sync, or tap Group Speakers to combine speakers.
+            </Text>
+          ) : null}
+
+          {!unavailable && cast.openNativeDialog ? (
+            <Pressable
+              testID="cast-native-dialog"
+              accessibilityRole="button"
+              accessibilityLabel="Group speakers using Android Cast"
+              accessibilityState={{ disabled: busy }}
+              disabled={busy}
+              onPress={() => {
+                hapticTap();
+                void openGroupDialog();
+              }}
+              style={{
+                minHeight: 64,
+                paddingHorizontal: 20,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 10,
+                borderRadius: 18,
+                borderWidth: 1,
+                borderColor: tokens.accent,
+                backgroundColor: mix(tokens.accent, tokens.sheet, 16),
+              }}
+            >
+              <MusicIcon name="speaker" size={20} color={tokens.accent} />
+              <Text style={{ color: tokens.label, fontSize: 18, fontWeight: "700" }}>
+                Group Speakers
+              </Text>
+            </Pressable>
+          ) : null}
 
           {cast.target !== null ? <CastVolume /> : null}
 

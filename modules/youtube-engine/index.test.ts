@@ -18,6 +18,7 @@ import {
   browseArtist,
   browseCollection,
   clearEngineCaches,
+  invalidateAudioCache,
   lastStreamFormat,
   prefetchAudio,
   related,
@@ -407,7 +408,18 @@ describe("resolveAudio", () => {
       subtitle: "47.4M monthly audience",
       description: "",
       artworkUrl: null,
-      topSongs: [],
+      topSongs: [
+        {
+          id: "b393RtiIA18",
+          title: "Un Millón de Primaveras",
+          artist: "Vicente Fernández",
+          album: "",
+          durationSeconds: 174,
+          artworkUrl: null,
+          explicit: false,
+          source: "youtube_music",
+        },
+      ],
       albums: [],
       singles: [],
       playlists: [],
@@ -421,5 +433,59 @@ describe("resolveAudio", () => {
 
     native.browseCollection.mockRejectedValue(new Error("offline"));
     await expect(browseCollection("MPREb_ckLfEPIIv5v")).resolves.toBeNull();
+  });
+
+  it("does not cache empty artist or collection profiles", async () => {
+    native.browseArtist.mockResolvedValue({
+      browseId: "UC_EMPTY",
+      name: "Empty Artist",
+      subtitle: "Artist",
+      description: "",
+      artworkUrl: null,
+      topSongs: [],
+      albums: [],
+      singles: [],
+      playlists: [],
+      relatedArtists: [],
+      explicitKnown: true,
+    });
+    await browseArtist("UC_EMPTY");
+    await browseArtist("UC_EMPTY");
+    expect(native.browseArtist).toHaveBeenCalledTimes(2);
+
+    native.browseCollection.mockResolvedValue({
+      browseId: "MPREb_EMPTY",
+      kind: "album",
+      title: "Empty Album",
+      subtitle: "",
+      artist: "",
+      artworkUrl: null,
+      tracks: [],
+      explicitKnown: true,
+    });
+    await browseCollection("MPREb_EMPTY");
+    await browseCollection("MPREb_EMPTY");
+    expect(native.browseCollection).toHaveBeenCalledTimes(2);
+  });
+
+  it("invalidateAudioCache evicts one track or all cached stream URLs", async () => {
+    const futureExpiry = Date.now() + 6 * 60 * 60 * 1000;
+    native.resolveAudio.mockResolvedValue({ ...RESOLVED, expiresAt: futureExpiry });
+
+    await resolveAudio("trackA00001");
+    await resolveAudio("trackB00002");
+    expect(native.resolveAudio).toHaveBeenCalledTimes(2);
+
+    await resolveAudio("trackA00001");
+    expect(native.resolveAudio).toHaveBeenCalledTimes(2);
+
+    invalidateAudioCache("trackA00001");
+    await resolveAudio("trackA00001");
+    await resolveAudio("trackB00002");
+    expect(native.resolveAudio).toHaveBeenCalledTimes(3);
+
+    invalidateAudioCache();
+    await resolveAudio("trackB00002");
+    expect(native.resolveAudio).toHaveBeenCalledTimes(4);
   });
 });

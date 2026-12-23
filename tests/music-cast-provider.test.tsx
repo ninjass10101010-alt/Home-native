@@ -15,6 +15,7 @@ const mockGetVolume = jest.fn(async () => 0.5);
 const mockIsMute = jest.fn(async () => false);
 const mockSetVolume = jest.fn();
 const mockSetMute = jest.fn();
+const mockInvalidateAudioCache = jest.fn();
 const mockResolveAudio = jest.fn();
 const mockToggle = jest.fn();
 const mockPauseLocal = jest.fn();
@@ -23,8 +24,23 @@ const mockAdvanceForCast = jest.fn();
 const mockPreviousForCast = jest.fn();
 const mockSetCastSink = jest.fn();
 const mockRecordHistory = jest.fn(async (_track: any) => {});
+let mockBridgeAvailable = false;
+const mockBridgeGetDevices = jest.fn();
+const mockBridgeTriggerActiveScan = jest.fn();
+const mockBridgeSelectDevice = jest.fn();
+const mockBridgeGetCurrentDevice = jest.fn();
+let mockBridgeDevicesListener: ((devices: any[]) => void) | null = null;
+const mockBridgeUnsubscribe = jest.fn();
 
-const device = {
+const device: {
+  deviceId: string;
+  friendlyName: string;
+  capabilities: string[];
+  deviceVersion: string;
+  icons: never[];
+  ipAddress: string;
+  modelName: string;
+} = {
   deviceId: "tv",
   friendlyName: "Living Room",
   capabilities: [],
@@ -35,6 +51,10 @@ const device = {
 };
 
 let mockDevices: any[] = [device];
+const mockShowCastDialog = jest.fn(async () => true);
+const mockGetDiscoveryDevices = jest.fn(async () => [] as any[]);
+let mockSessionResumed: ((session: any) => void) | null = null;
+const mockSessionResumedRemove = jest.fn();
 let mockSessionStarted: ((session: any) => void) | null = null;
 let mockSessionStartFailed: ((session: any, error: string) => void) | null = null;
 let mockSession: any = null;
@@ -58,6 +78,10 @@ jest.mock("react-native-google-cast", () => ({
   __esModule: true,
   default: {},
   CastContext: {
+    showCastDialog: () => mockShowCastDialog(),
+    discoveryManager: {
+      getDevices: () => mockGetDiscoveryDevices(),
+    },
     sessionManager: {
       startSession: (id: string) => mockStartSession(id),
       endCurrentSession: (stopCasting: boolean) => mockEndCurrentSession(stopCasting),
@@ -68,6 +92,15 @@ jest.mock("react-native-google-cast", () => ({
           remove: () => {
             if (mockSessionStarted === handler) mockSessionStarted = null;
             mockSessionStartedRemove();
+          },
+        };
+      },
+      onSessionResumed: (handler: (session: any) => void) => {
+        mockSessionResumed = handler;
+        return {
+          remove: () => {
+            if (mockSessionResumed === handler) mockSessionResumed = null;
+            mockSessionResumedRemove();
           },
         };
       },
@@ -95,10 +128,25 @@ jest.mock("../src/music/playback", () => ({
   usePlaybackPosition: () => mockPlayback.position ?? 0,
 }));
 jest.mock("../modules/youtube-engine", () => ({
+  invalidateAudioCache: (id?: string) => mockInvalidateAudioCache(id),
   resolveAudio: (id: string) => mockResolveAudio(id),
   // The last resolution (the codec chip's truth) and its subscription.
   lastStreamFormat: jest.fn(() => null),
   subscribeStreamFormat: jest.fn(() => () => {}),
+}));
+jest.mock("../modules/cast-bridge", () => ({
+  isCastBridgeAvailable: () => mockBridgeAvailable,
+  getCastDevices: () => mockBridgeGetDevices(),
+  triggerActiveCastScan: (ms?: number) => mockBridgeTriggerActiveScan(ms),
+  selectCastDevice: (id: string, name?: string | null) => mockBridgeSelectDevice(id, name),
+  getCurrentCastDevice: () => mockBridgeGetCurrentDevice(),
+  subscribeCastDevices: (listener: (devices: any[]) => void) => {
+    mockBridgeDevicesListener = listener;
+    return () => {
+      if (mockBridgeDevicesListener === listener) mockBridgeDevicesListener = null;
+      mockBridgeUnsubscribe();
+    };
+  },
 }));
 
 import { CastProvider, useCast } from "../src/music/CastProvider";
@@ -152,9 +200,16 @@ beforeEach(() => {
   mockDevices = [device];
   mockSession = null;
   mockSessionStarted = null;
+  mockSessionResumed = null;
   mockSessionStartFailed = null;
   mockStatus = null;
   mockPosition = 0;
+  mockBridgeAvailable = false;
+  mockBridgeDevicesListener = null;
+  mockBridgeGetDevices.mockResolvedValue(null);
+  mockBridgeTriggerActiveScan.mockResolvedValue(null);
+  mockBridgeSelectDevice.mockResolvedValue(null);
+  mockBridgeGetCurrentDevice.mockResolvedValue(null);
   mockPlayback = {
     current: null,
     queue: [],
@@ -1297,4 +1352,344 @@ test("volume controls are a no-op without a session", async () => {
   expect(mockSetMute).not.toHaveBeenCalled();
   expect(api.volume).toBe(0.5);
   expect(api.muted).toBe(false);
+});
+
+test("speaker group connect allows longer multizone timeout and matches leader session by friendlyName", async () => {
+  jest.useFakeTimers();
+  try {
+    const groupDevice = {
+      ...device,
+      deviceId: "grp-1",
+      friendlyName: "Whole Home",
+      capabilities: ["AudioOut", "MultizoneGroup"],
+      modelName: "Google Cast Group",
+    };
+    const leaderSession = sessionFor(
+      { ...groupDevice, deviceId: "leader-99", friendlyName: "Whole Home" },
+      client()
+    );
+    mockDevices = [groupDevice];
+    mockStartSession.mockResolvedValue(true);
+    mockGetCurrentCastSession.mockResolvedValue(null);
+
+    let api!: ReturnType<typeof useCast>;
+    render(
+      <CastProvider>
+        <Actions onReady={(v) => { api = v; }} />
+      </CastProvider>
+    );
+    await act(async () => {});
+
+    let pending!: Promise<boolean>;
+    await act(async () => {
+      pending = api.connect("grp-1");
+      await Promise.resolve();
+    });
+
+    // Past the 6s single-device timeout — speaker group must still be waiting.
+    await act(async () => {
+      jest.advanceTimersByTime(8000);
+      await Promise.resolve();
+    });
+    expect(api.busy).toBe(true);
+
+    await act(async () => {
+      mockSessionResumed?.(leaderSession);
+      await Promise.resolve();
+    });
+    let connected = false;
+    await act(async () => { connected = await pending; });
+    expect(connected).toBe(true);
+    expect(api.target?.id).toBe("grp-1");
+    expect(api.target?.isGroup).toBe(true);
+    expect(mockSessionResumedRemove).toHaveBeenCalled();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("startCast invalidates cached stream URL, exposes resolved duration, and play reloads idle receiver", async () => {
+  mockStartSession.mockResolvedValue(true);
+  mockResolveAudio.mockResolvedValue({
+    url: "https://rr.example/fresh-v2",
+    mimeType: "audio/mp4",
+    durationSeconds: 312,
+  });
+  mockGetCurrentCastSession.mockResolvedValue(sessionFor());
+
+  const trackNoDuration: MediaTrack = { ...track, durationSeconds: null };
+  let api!: ReturnType<typeof useCast>;
+  const tree = () => (
+    <CastProvider>
+      <Actions onReady={(v) => { api = v; }} />
+    </CastProvider>
+  );
+  const view = render(tree());
+  await act(async () => {});
+  await act(async () => {
+    await api.connect("tv");
+    await api.startCast(trackNoDuration);
+  });
+
+  expect(mockInvalidateAudioCache).toHaveBeenCalledWith("v1");
+  expect(mockResolveAudio).toHaveBeenCalledWith("v1");
+  expect(api.duration).toBe(312);
+
+  // Media status streamDuration overrides when present.
+  mockStatus = { playerState: "idle", idleReason: "cancelled", mediaInfo: { streamDuration: 315 } };
+  await act(async () => { view.rerender(tree()); });
+  expect(api.duration).toBe(315);
+
+  // Pressing play while receiver is idle reloads the track instead of calling dead client.play().
+  mockLoadMedia.mockClear();
+  mockClientPlay.mockClear();
+  await act(async () => { await api.play(); });
+  expect(mockLoadMedia).toHaveBeenCalledTimes(1);
+  expect(mockClientPlay).not.toHaveBeenCalled();
+});
+
+test("updates target metadata when Android native Cast dialog changes the session device", async () => {
+  const kitchen = { ...device, deviceId: "kitchen", friendlyName: "Kitchen" };
+  const grouped = {
+    ...device,
+    deviceId: "kitchen-grp",
+    friendlyName: "Kitchen + 2",
+    capabilities: ["AudioOut", "MultizoneGroup"],
+    modelName: "Google Cast Group",
+  };
+  mockSession = sessionFor(kitchen);
+  let api!: ReturnType<typeof useCast>;
+  const tree = () => (
+    <CastProvider>
+      <Actions onReady={(v) => { api = v; }} />
+    </CastProvider>
+  );
+  const view = render(tree());
+  await waitFor(() => expect(api.target?.name).toBe("Kitchen"));
+
+  mockSession = sessionFor(grouped);
+  await act(async () => { view.rerender(tree()); });
+  await waitFor(() => expect(api.target?.name).toBe("Kitchen + 2"));
+  expect(api.target?.isGroup).toBe(true);
+});
+
+test("CastBridge discovery keeps Downstairs speaker group visible and refreshDevices triggers active scan", async () => {
+  mockBridgeAvailable = true;
+  // Simulate react-native-google-cast dropping the speaker group while CastBridge preserves it.
+  mockDevices = [{ ...device, deviceId: "kitchen", friendlyName: "Kitchen" }];
+  const downstairs = {
+    deviceId: "downstairs-grp",
+    friendlyName: "Downstairs",
+    modelName: "Google Cast Group",
+    capabilities: ["AudioOut", "MultizoneGroup"],
+    isGroup: true,
+    hasActiveSession: true,
+  };
+  const kitchen = {
+    deviceId: "kitchen",
+    friendlyName: "Kitchen",
+    modelName: "Nest Mini",
+    capabilities: ["AudioOut"],
+  };
+  mockBridgeGetDevices.mockResolvedValue([kitchen]);
+  mockBridgeTriggerActiveScan.mockResolvedValue([downstairs, kitchen]);
+
+  let api!: ReturnType<typeof useCast>;
+  render(
+    <CastProvider>
+      <Actions onReady={(v) => { api = v; }} />
+    </CastProvider>
+  );
+
+  await waitFor(() => expect(api.devices.map((d) => d.name)).toEqual(["Kitchen"]));
+
+  // Active scan discovers Downstairs group even though RNGCDiscoveryManager only reports Kitchen.
+  await act(async () => { await api.refreshDevices?.(); });
+  expect(mockBridgeTriggerActiveScan).toHaveBeenCalledWith(10_000);
+  expect(api.devices.map((d) => d.name)).toEqual(["Downstairs", "Kitchen"]);
+  expect(api.devices[0]?.isGroup).toBe(true);
+
+  // Live MediaRouter push updates device list immediately.
+  await act(async () => {
+    mockBridgeDevicesListener?.([
+      downstairs,
+      kitchen,
+      { deviceId: "patio", friendlyName: "Patio", capabilities: ["AudioOut"] },
+    ]);
+  });
+  expect(api.devices.map((d) => d.name)).toEqual(["Downstairs", "Kitchen", "Patio"]);
+});
+
+test("refreshDevices merges manual discovery results with existing useDevices list", async () => {
+  mockDevices = [{ ...device, deviceId: "kitchen", friendlyName: "Kitchen" }];
+  mockGetDiscoveryDevices.mockResolvedValue([
+    {
+      ...device,
+      deviceId: "downstairs-grp",
+      friendlyName: "Downstairs",
+      capabilities: ["AudioOut", "MultizoneGroup"],
+      modelName: "Google Cast Group",
+    },
+  ]);
+
+  let api!: ReturnType<typeof useCast>;
+  render(
+    <CastProvider>
+      <Actions onReady={(v) => { api = v; }} />
+    </CastProvider>
+  );
+  await act(async () => {});
+  expect(api.devices.map((d) => d.name)).toEqual(["Kitchen"]);
+
+  await act(async () => { await api.refreshDevices?.(); });
+  expect(api.devices.map((d) => d.name)).toEqual(["Downstairs", "Kitchen"]);
+});
+
+test("switching from a single speaker to Downstairs via CastBridge survives transient session=null", async () => {
+  mockBridgeAvailable = true;
+  const kitchen = {
+    ...device,
+    deviceId: "kitchen",
+    friendlyName: "Kitchen",
+    modelName: "Nest Mini",
+    capabilities: ["AudioOut"],
+  };
+  const downstairs = {
+    ...device,
+    deviceId: "downstairs-grp",
+    friendlyName: "Downstairs",
+    modelName: "Google Cast Group",
+    capabilities: ["AudioOut", "MultizoneGroup"],
+    isGroup: true,
+  };
+  mockBridgeGetDevices.mockResolvedValue([downstairs, kitchen]);
+  mockBridgeSelectDevice.mockResolvedValue({ status: "switching" });
+  mockBridgeGetCurrentDevice.mockResolvedValue(downstairs);
+
+  const kitchenSession = sessionFor(kitchen);
+  // Simulate RNGCCastSession stale getCastDevice throwing while CastBridge knows the live group!
+  const downstairsSession = {
+    ...sessionFor(downstairs),
+    getCastDevice: jest.fn().mockRejectedValue(new Error("stale cache")),
+  };
+  mockSession = kitchenSession;
+  mockPlayback = { ...mockPlayback, current: track };
+
+  let api!: ReturnType<typeof useCast>;
+  const tree = () => (
+    <CastProvider>
+      <Actions onReady={(v) => { api = v; }} />
+    </CastProvider>
+  );
+  const view = render(tree());
+  await waitFor(() => expect(api.target?.name).toBe("Kitchen"));
+  await waitFor(() => expect(api.devices.length).toBe(2));
+
+  let connectPromise!: Promise<boolean>;
+  await act(async () => {
+    connectPromise = api.connect("downstairs-grp");
+    await Promise.resolve();
+  });
+
+  // Old Kitchen session tears down transiently mid-switch: must NOT park local audio!
+  mockSession = null;
+  await act(async () => { view.rerender(tree()); });
+  expect(mockParkLocal).not.toHaveBeenCalled();
+
+  // Downstairs group session comes up.
+  await act(async () => {
+    mockSessionStarted?.(downstairsSession);
+    await Promise.resolve();
+  });
+  let ok = false;
+  await act(async () => { ok = await connectPromise; });
+  expect(ok).toBe(true);
+  expect(mockBridgeSelectDevice).toHaveBeenCalledWith("downstairs-grp", "Downstairs");
+  expect(api.target?.id).toBe("downstairs-grp");
+  expect(api.target?.name).toBe("Downstairs");
+});
+
+test("cast auto-advance skips a broken track and continues the playlist", async () => {
+  mockStartSession.mockResolvedValue(true);
+  mockGetCurrentCastSession.mockResolvedValue(sessionFor());
+  mockResolveAudio.mockImplementation(async (id: string) => {
+    if (id === "v2") throw new Error("unavailable");
+    return { url: `https://rr.example/${id}`, mimeType: "audio/mp4", durationSeconds: 200 };
+  });
+  mockAdvanceForCast.mockReturnValueOnce(nextTrack).mockReturnValueOnce(thirdTrack);
+  mockPlayback = { ...mockPlayback, queue: [track, nextTrack, thirdTrack] };
+
+  let api!: ReturnType<typeof useCast>;
+  const tree = () => (
+    <CastProvider>
+      <Actions onReady={(v) => { api = v; }} />
+    </CastProvider>
+  );
+  const view = render(tree());
+  await act(async () => {});
+  mockStatus = { playerState: "playing", idleReason: null };
+  await act(async () => {
+    await api.connect("tv");
+    await api.startCast(track);
+  });
+  await act(async () => { view.rerender(tree()); });
+
+  // Track 1 finishes; Track 2 fails to resolve; Cast must skip to Track 3.
+  mockStatus = { playerState: "idle", idleReason: "finished" };
+  await act(async () => { view.rerender(tree()); });
+
+  await waitFor(() =>
+    expect(mockLoadMedia).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        mediaInfo: expect.objectContaining({ contentId: "v3" }),
+      })
+    )
+  );
+  expect(mockAdvanceForCast).toHaveBeenCalledTimes(2);
+});
+
+test("cast idle/error on a multi-track playlist retries once then skips to next track", async () => {
+  mockStartSession.mockResolvedValue(true);
+  mockGetCurrentCastSession.mockResolvedValue(sessionFor());
+  mockResolveAudio.mockImplementation(async (id: string) => ({
+    url: `https://rr.example/${id}`,
+    mimeType: "audio/mp4",
+    durationSeconds: 200,
+  }));
+  mockAdvanceForCast.mockReturnValueOnce(nextTrack);
+  mockPlayback = { ...mockPlayback, queue: [track, nextTrack] };
+
+  let api!: ReturnType<typeof useCast>;
+  const tree = () => (
+    <CastProvider>
+      <Actions onReady={(v) => { api = v; }} />
+    </CastProvider>
+  );
+  const view = render(tree());
+  await act(async () => {});
+  await act(async () => {
+    await api.connect("tv");
+    await api.startCast(track);
+  });
+  expect(mockLoadMedia).toHaveBeenCalledTimes(1);
+
+  // First idle/error on v1: retries v1 with a fresh URL instead of halting.
+  mockStatus = { playerState: "idle", idleReason: "error", mediaSessionId: 1 };
+  await act(async () => { view.rerender(tree()); });
+  await waitFor(() => expect(mockLoadMedia).toHaveBeenCalledTimes(2));
+  expect(mockAdvanceForCast).not.toHaveBeenCalled();
+
+  // Receiver reports loading, then hits idle/error again on v1: skips to v2.
+  mockStatus = { playerState: "loading", idleReason: null, mediaSessionId: 2 };
+  await act(async () => { view.rerender(tree()); });
+  mockStatus = { playerState: "idle", idleReason: "error", mediaSessionId: 2 };
+  await act(async () => { view.rerender(tree()); });
+  await waitFor(() =>
+    expect(mockLoadMedia).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        mediaInfo: expect.objectContaining({ contentId: "v2" }),
+      })
+    )
+  );
+  expect(mockAdvanceForCast).toHaveBeenCalledWith(true);
 });

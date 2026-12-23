@@ -17,6 +17,7 @@ import {
   search as engineSearch,
 } from "../../modules/youtube-engine";
 import { useTheme } from "../theme/ThemeProvider";
+import { useAuth } from "../state/AuthProvider";
 import { hapticTap } from "../theme/haptics";
 import { mix } from "../theme/mix";
 import { musicTokensFor } from "../theme/music-tokens";
@@ -68,6 +69,7 @@ import {
 } from "./library";
 import { currentLineIndex, fetchLyrics, type LyricLine } from "./lyrics";
 import { usePlayback } from "./playback";
+import { shuffleTracks } from "./queue";
 import {
   FAMILY_MIXES,
   fetchSimilarTracks,
@@ -208,6 +210,7 @@ export function MusicPlayer() {
     artworkUrl: string | null;
     isRemoteAccount: boolean;
     explicitKnown: boolean;
+    loadError: string | null;
     rawTracks: CollectionTrackItem[];
   } | null>(null);
   const [collectionLoading, setCollectionLoading] = React.useState(false);
@@ -231,6 +234,8 @@ export function MusicPlayer() {
   const liveSearchTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSearchedTermRef = React.useRef("");
   const searchRequestIdRef = React.useRef(0);
+  const artistRequestIdRef = React.useRef(0);
+  const collectionRequestIdRef = React.useRef(0);
 
   React.useEffect(() => {
     if (!sleepTimerEndsAt) return;
@@ -282,6 +287,7 @@ export function MusicPlayer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [policy.isParent, policy.filterOn, deniedKey]
   );
+  const { hydrated: authHydrated, role: authRole } = useAuth();
   const isParent = stablePolicy.isParent;
   const visible = React.useMemo(() => visibleTracks(tracks, stablePolicy), [tracks, stablePolicy]);
   const visibleQueue = React.useMemo(() => visibleTracks(queue, stablePolicy), [queue, stablePolicy]);
@@ -290,10 +296,15 @@ export function MusicPlayer() {
   const visibleLiked = React.useMemo(() => visibleTracks(likedTracks, stablePolicy), [likedTracks, stablePolicy]);
   const visiblePlaylists = React.useMemo(
     () =>
-      playlists.map((pl) => ({
-        ...pl,
-        tracks: visibleTracks(pl.tracks, stablePolicy),
-      })),
+      playlists.map((pl) => {
+        const vis = visibleTracks(pl.tracks, stablePolicy);
+        const hiddenCount = (pl.hiddenTrackCount ?? 0) + Math.max(0, pl.tracks.length - vis.length);
+        return {
+          ...pl,
+          tracks: vis,
+          hiddenTrackCount: hiddenCount,
+        };
+      }),
     [playlists, stablePolicy]
   );
   const visibleCurrent = current && !isContentHidden(current, stablePolicy) ? current : null;
@@ -337,19 +348,43 @@ export function MusicPlayer() {
     () => filterArtistProfile(rawArtistProfile),
     [rawArtistProfile, filterArtistProfile]
   );
+  const rawModalArtistTracks = React.useMemo(() => {
+    if (rawArtistProfile && rawArtistProfile.topSongs.length > 0) {
+      return rawArtistProfile.topSongs;
+    }
+    return rawArtistTracks;
+  }, [rawArtistProfile, rawArtistTracks]);
   const visibleModalArtistTracks = React.useMemo(() => {
     if (visibleModalArtistProfile && visibleModalArtistProfile.topSongs.length > 0) {
       return visibleModalArtistProfile.topSongs;
     }
     return visibleTracks(rawArtistTracks, stablePolicy);
   }, [visibleModalArtistProfile, rawArtistTracks, stablePolicy]);
+  const artistHiddenByFilter =
+    !isParent && rawModalArtistTracks.length > 0 && visibleModalArtistTracks.length === 0;
+  const artistNote = React.useMemo(() => {
+    if (!activeArtist || loadingArtistTracks || visibleModalArtistTracks.length > 0) return null;
+    return searchNote({
+      visible: 0,
+      total: rawModalArtistTracks.length,
+      unrated: countUnrated(rawModalArtistTracks),
+      explicitKnown: rawArtistProfile?.explicitKnown ?? true,
+      isParent,
+    });
+  }, [activeArtist, loadingArtistTracks, visibleModalArtistTracks.length, rawModalArtistTracks, rawArtistProfile, isParent]);
 
   const visibleCollectionTracks = React.useMemo(
     () => (activeCollection ? visibleTracks(activeCollection.rawTracks, stablePolicy) : []),
     [activeCollection, stablePolicy]
   );
+  const collectionHiddenByFilter = Boolean(
+    !isParent &&
+      activeCollection &&
+      activeCollection.rawTracks.length > 0 &&
+      visibleCollectionTracks.length === 0
+  );
   const collectionNote = React.useMemo(() => {
-    if (!activeCollection || collectionLoading) return null;
+    if (!activeCollection || collectionLoading || activeCollection.loadError) return null;
     if (visibleCollectionTracks.length > 0) return null;
     return searchNote({
       visible: 0,
@@ -394,7 +429,7 @@ export function MusicPlayer() {
     return () => {
       alive = false;
     };
-  }, [isParent]);
+  }, [isParent, authHydrated, authRole]);
 
   const visibleYouTubePlaylists = React.useMemo(
     () =>
@@ -458,6 +493,7 @@ export function MusicPlayer() {
     async (artistName: string, artworkUrl?: string | null, browseId?: string) => {
       const trimmed = artistName.trim();
       if (!trimmed) return;
+      const reqId = ++artistRequestIdRef.current;
       setActiveArtist({ name: trimmed, artworkUrl: artworkUrl ?? null, browseId });
       setRawArtistProfile(null);
       setRawArtistTracks([]);
@@ -468,6 +504,7 @@ export function MusicPlayer() {
         let fallbackTracks: MediaTrack[] = [];
         if (!resolvedBrowseId) {
           const outcome = await engineSearch(trimmed, 20);
+          if (reqId !== artistRequestIdRef.current) return;
           fallbackTracks = outcome.tracks;
           if (outcome.topArtist?.browseId && !isArtistHidden(outcome.topArtist.name, stablePolicy)) {
             resolvedBrowseId = outcome.topArtist.browseId;
@@ -479,16 +516,32 @@ export function MusicPlayer() {
         let loadedProfile: ArtistProfile | null = null;
         if (resolvedBrowseId && typeof browseArtist === "function" && !isArtistHidden(trimmed, stablePolicy)) {
           loadedProfile = await browseArtist(resolvedBrowseId);
+          if (reqId !== artistRequestIdRef.current) return;
         }
         if (loadedProfile) {
           setRawArtistProfile(loadedProfile);
-          const vis = visibleTracks(loadedProfile.topSongs, stablePolicy);
-          if (vis.length > 0 && typeof prefetchAudio === "function") {
-            void prefetchAudio(vis[0].id);
+          if (loadedProfile.topSongs.length > 0) {
+            const vis = visibleTracks(loadedProfile.topSongs, stablePolicy);
+            if (vis.length > 0 && typeof prefetchAudio === "function") {
+              void prefetchAudio(vis[0].id);
+            }
+          } else {
+            // Profile loaded (albums/playlists) but topSongs was empty: fill playable fallback tracks.
+            if (fallbackTracks.length === 0) {
+              const outcome = await engineSearch(trimmed, 25);
+              if (reqId !== artistRequestIdRef.current) return;
+              fallbackTracks = outcome.tracks;
+            }
+            setRawArtistTracks(fallbackTracks);
+            const vis = visibleTracks(fallbackTracks, stablePolicy);
+            if (vis.length > 0 && typeof prefetchAudio === "function") {
+              void prefetchAudio(vis[0].id);
+            }
           }
         } else {
           if (fallbackTracks.length === 0) {
             const outcome = await engineSearch(trimmed, 25);
+            if (reqId !== artistRequestIdRef.current) return;
             fallbackTracks = outcome.tracks;
           }
           setRawArtistTracks(fallbackTracks);
@@ -498,10 +551,13 @@ export function MusicPlayer() {
           }
         }
       } catch {
+        if (reqId !== artistRequestIdRef.current) return;
         setRawArtistTracks([]);
         setRawArtistProfile(null);
       } finally {
-        setLoadingArtistTracks(false);
+        if (reqId === artistRequestIdRef.current) {
+          setLoadingArtistTracks(false);
+        }
       }
     },
     [stablePolicy]
@@ -517,6 +573,7 @@ export function MusicPlayer() {
       artworkUrl: string | null;
       isRemoteAccount?: boolean;
     }) => {
+      const reqId = ++collectionRequestIdRef.current;
       const isRemote = args.isRemoteAccount === true;
       setActiveCollection({
         browseId: args.browseId,
@@ -527,15 +584,17 @@ export function MusicPlayer() {
         artworkUrl: args.artworkUrl,
         isRemoteAccount: isRemote,
         explicitKnown: true,
+        loadError: null,
         rawTracks: [],
       });
       setCollectionLoading(true);
       try {
         if (isRemote) {
           const items = await fetchYouTubePlaylistItems(args.browseId);
+          if (reqId !== collectionRequestIdRef.current) return;
           setActiveCollection((prev) =>
             prev && prev.browseId === args.browseId
-              ? { ...prev, explicitKnown: true, rawTracks: items }
+              ? { ...prev, explicitKnown: true, loadError: null, rawTracks: items }
               : prev
           );
           const vis = visibleTracks(items, stablePolicy);
@@ -544,28 +603,47 @@ export function MusicPlayer() {
           }
         } else if (typeof browseCollection === "function") {
           const detail = await browseCollection(args.browseId);
+          if (reqId !== collectionRequestIdRef.current) return;
           if (detail) {
-            setActiveCollection({
-              browseId: detail.browseId,
-              kind: detail.kind,
-              title: detail.title || args.title,
-              subtitle: detail.subtitle || args.subtitle,
-              artist: detail.artist || args.artist,
-              artworkUrl: detail.artworkUrl ?? args.artworkUrl,
-              isRemoteAccount: false,
-              explicitKnown: detail.explicitKnown,
-              rawTracks: detail.tracks,
-            });
+            setActiveCollection((prev) =>
+              prev && prev.browseId === args.browseId
+                ? {
+                    browseId: detail.browseId,
+                    kind: detail.kind,
+                    title: detail.title || args.title,
+                    subtitle: detail.subtitle || args.subtitle,
+                    artist: detail.artist || args.artist,
+                    artworkUrl: detail.artworkUrl ?? args.artworkUrl,
+                    isRemoteAccount: false,
+                    explicitKnown: detail.explicitKnown,
+                    loadError: null,
+                    rawTracks: detail.tracks,
+                  }
+                : prev
+            );
             const vis = visibleTracks(detail.tracks, stablePolicy);
             if (vis.length > 0 && typeof prefetchAudio === "function") {
               void prefetchAudio(vis[0].id);
             }
+          } else {
+            setActiveCollection((prev) =>
+              prev && prev.browseId === args.browseId
+                ? { ...prev, loadError: "Couldn't load tracks for this album or playlist." }
+                : prev
+            );
           }
         }
       } catch {
-        // Collection remains open with honest empty note.
+        if (reqId !== collectionRequestIdRef.current) return;
+        setActiveCollection((prev) =>
+          prev && prev.browseId === args.browseId
+            ? { ...prev, loadError: "Couldn't load tracks for this album or playlist." }
+            : prev
+        );
       } finally {
-        setCollectionLoading(false);
+        if (reqId === collectionRequestIdRef.current) {
+          setCollectionLoading(false);
+        }
       }
     },
     [stablePolicy]
@@ -573,15 +651,21 @@ export function MusicPlayer() {
 
   const handleCreateStation = async (track: MediaTrack) => {
     setSearching(true);
+    setSearchError(null);
     try {
       const similar = await fetchSimilarTracks(track, 25);
       const vis = visibleTracks(similar, policy);
       if (vis.length > 0) {
         await play(vis[0], vis);
+        setSearchOpen(false);
         setMode("stage");
+      } else {
+        setSearchError("No playable station tracks found for this song.");
+        setSearchOpen(true);
       }
     } catch {
-      // station fallback
+      setSearchError("Couldn't start a station right now.");
+      setSearchOpen(true);
     } finally {
       setSearching(false);
     }
@@ -595,6 +679,12 @@ export function MusicPlayer() {
       setSearchOpen(false);
       setSearching(true);
       setSearchError(null);
+      setTopArtist(null);
+      setSearchArtists([]);
+      setSearchAlbums([]);
+      setSearchPlaylists([]);
+      setInlineArtistProfile(null);
+      setSearchFilter("all");
       try {
         const outcome = await engineSearch(station.query, 25);
         setTracks(outcome.tracks);
@@ -604,9 +694,12 @@ export function MusicPlayer() {
         if (vis.length > 0) {
           await play(vis[0], vis);
           setMode("stage");
+        } else {
+          setSearchOpen(true);
         }
       } catch (e) {
         setSearchError(e instanceof Error ? e.message : "station_failed");
+        setSearchOpen(true);
       } finally {
         setSearching(false);
       }
@@ -622,6 +715,12 @@ export function MusicPlayer() {
       setSearchOpen(false);
       setSearching(true);
       setSearchError(null);
+      setTopArtist(null);
+      setSearchArtists([]);
+      setSearchAlbums([]);
+      setSearchPlaylists([]);
+      setInlineArtistProfile(null);
+      setSearchFilter("all");
       try {
         const outcome = await engineSearch(mixItem.query, 25);
         setTracks(outcome.tracks);
@@ -631,9 +730,12 @@ export function MusicPlayer() {
         if (vis.length > 0) {
           await play(vis[0], vis);
           setMode("stage");
+        } else {
+          setSearchOpen(true);
         }
       } catch (e) {
         setSearchError(e instanceof Error ? e.message : "mix_failed");
+        setSearchOpen(true);
       } finally {
         setSearching(false);
       }
@@ -1176,7 +1278,11 @@ export function MusicPlayer() {
                     artworkUrl: pl.artworkUrl,
                   })
                 }
-                onPlay={(track, list) => void play(track, list)}
+                onPlay={(track, list) => {
+                  void play(track, list);
+                  setSearchOpen(false);
+                  setMode("stage");
+                }}
                 onQueue={(track) => addToQueue(track)}
                 onPlayNext={playNext ? (track) => playNext(track) : undefined}
                 isLiked={isLiked}
@@ -1256,9 +1362,10 @@ export function MusicPlayer() {
           </View>
         ) : null}
 
-        {!visibleCurrent && cast.error ? (
+        {cast.error ? (
           <Text
             testID="music-cast-error"
+            accessibilityRole="alert"
             style={{ color: colors["color-accent-rose"], fontSize: TYPOGRAPHY.body.fontSize, lineHeight: TYPOGRAPHY.body.lineHeight }}
           >
             {cast.error}
@@ -1344,7 +1451,11 @@ export function MusicPlayer() {
                     tracks={similarTracks}
                     tokens={tokens}
                     currentTrackTitle={visibleCurrent.title}
-                    onPlay={(track, list) => void play(track, list)}
+                    onPlay={(track, list) => {
+                  void play(track, list);
+                  setSearchOpen(false);
+                  setMode("stage");
+                }}
                     onQueue={(track) => addToQueue(track)}
                     onPlayNext={playNext ? (track) => playNext(track) : undefined}
                     onSelectArtist={(artist) => void openArtistProfile(artist)}
@@ -1380,7 +1491,11 @@ export function MusicPlayer() {
                 repeat={repeat}
                 onToggleShuffle={toggleShuffleMode}
                 onCycleRepeat={cycleRepeatMode}
-                onPlay={(track, list) => void play(track, list)}
+                onPlay={(track, list) => {
+                  void play(track, list);
+                  setSearchOpen(false);
+                  setMode("stage");
+                }}
                 onRemove={(index) => removeFromQueue(index)}
                 onMove={(from, to) => moveQueueItem(from, to)}
                 onPlayNext={playNext ? (track) => playNext(track) : undefined}
@@ -1462,7 +1577,11 @@ export function MusicPlayer() {
                   <HistoryShelf
                     history={visibleHistory}
                     tokens={tokens}
-                    onPlay={(track, list) => void play(track, list)}
+                    onPlay={(track, list) => {
+                  void play(track, list);
+                  setSearchOpen(false);
+                  setMode("stage");
+                }}
                     onPlayNext={playNext ? (track) => playNext(track) : undefined}
                   />
                 ) : null}
@@ -1478,9 +1597,83 @@ export function MusicPlayer() {
             ) : null}
 
             {error ? (
-              <Text style={{ color: colors["color-accent-rose"], fontSize: TYPOGRAPHY.body.fontSize, lineHeight: TYPOGRAPHY.body.lineHeight }}>
-                {error}
-              </Text>
+              <View
+                testID="music-playback-error"
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 10,
+                  padding: 12,
+                  borderRadius: tokens.panelRadius,
+                  borderWidth: 1,
+                  borderColor: colors["color-accent-rose"],
+                  backgroundColor: tokens.panel,
+                }}
+              >
+                <Text
+                  accessibilityRole="alert"
+                  style={{
+                    flex: 1,
+                    minWidth: 180,
+                    color: colors["color-accent-rose"],
+                    fontSize: TYPOGRAPHY.body.fontSize,
+                    lineHeight: TYPOGRAPHY.body.lineHeight,
+                  }}
+                >
+                  {error === "resolve_failed" || error === "play_failed"
+                    ? "Couldn't load audio for this song."
+                    : error === "download_failed"
+                      ? "Couldn't download this song."
+                      : error}
+                </Text>
+                <Pressable
+                  testID="music-error-retry"
+                  accessibilityRole="button"
+                  accessibilityLabel="Retry playing this song"
+                  onPress={() => {
+                    hapticTap();
+                    void play(visibleCurrent, visibleQueue.length > 0 ? visibleQueue : [visibleCurrent]);
+                  }}
+                  style={{
+                    minHeight: 64,
+                    paddingHorizontal: 18,
+                    borderRadius: 14,
+                    backgroundColor: tokens.accent,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: tokens.onAccent, fontSize: TYPOGRAPHY.body.fontSize, fontWeight: "700" }}>
+                    Retry
+                  </Text>
+                </Pressable>
+                {visibleQueue.length > 1 ? (
+                  <Pressable
+                    testID="music-error-skip"
+                    accessibilityRole="button"
+                    accessibilityLabel="Skip to next song"
+                    onPress={() => {
+                      hapticTap();
+                      activeNextHandler();
+                    }}
+                    style={{
+                      minHeight: 64,
+                      paddingHorizontal: 18,
+                      borderRadius: 14,
+                      borderWidth: 1,
+                      borderColor: tokens.panelRim,
+                      backgroundColor: tokens.sheet,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: tokens.label, fontSize: TYPOGRAPHY.body.fontSize, fontWeight: "700" }}>
+                      Skip
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
             ) : null}
 
             {mode !== "library" && visibleDownloads.length > 0 ? (
@@ -1499,7 +1692,11 @@ export function MusicPlayer() {
                   <HistoryShelf
                     history={visibleHistory}
                     tokens={tokens}
-                    onPlay={(track, list) => void play(track, list)}
+                    onPlay={(track, list) => {
+                  void play(track, list);
+                  setSearchOpen(false);
+                  setMode("stage");
+                }}
                     onPlayNext={playNext ? (track) => playNext(track) : undefined}
                   />
                 ) : null}
@@ -1560,7 +1757,11 @@ export function MusicPlayer() {
               <HistoryShelf
                 history={visibleHistory}
                 tokens={tokens}
-                onPlay={(track, list) => void play(track, list)}
+                onPlay={(track, list) => {
+                  void play(track, list);
+                  setSearchOpen(false);
+                  setMode("stage");
+                }}
                 onPlayNext={playNext ? (track) => playNext(track) : undefined}
               />
             ) : null}
@@ -1575,6 +1776,17 @@ export function MusicPlayer() {
           artworkUrl={activeArtist.artworkUrl}
           tracks={visibleModalArtistTracks}
           profile={visibleModalArtistProfile}
+          noteText={artistNote?.text ?? null}
+          hiddenByFilter={artistHiddenByFilter}
+          onOpenParentUnlock={
+            typeof unlockMusicParent === "function"
+              ? () => {
+                  setArtistModalOpen(false);
+                  setParentPinError(null);
+                  setParentPinOpen(true);
+                }
+              : undefined
+          }
           loading={loadingArtistTracks}
           isFavorite={isFavoriteArtist(favoriteArtists, activeArtist.name)}
           isParent={isParent}
@@ -1587,20 +1799,25 @@ export function MusicPlayer() {
               ? (track) => setAddToPlaylistTrack(track)
               : undefined
           }
-          onClose={() => setArtistModalOpen(false)}
+          onClose={() => {
+            artistRequestIdRef.current += 1;
+            setArtistModalOpen(false);
+          }}
           onToggleFavorite={() => handleToggleFavoriteArtist(activeArtist.name, activeArtist.artworkUrl)}
           onPlayAll={() => {
             if (visibleModalArtistTracks.length > 0) {
               void play(visibleModalArtistTracks[0], visibleModalArtistTracks);
               setArtistModalOpen(false);
+              setSearchOpen(false);
               setMode("stage");
             }
           }}
           onShuffle={() => {
             if (visibleModalArtistTracks.length > 0) {
-              const shuffled = [...visibleModalArtistTracks].sort(() => Math.random() - 0.5);
+              const shuffled = shuffleTracks(visibleModalArtistTracks, Math.random);
               void play(shuffled[0], shuffled);
               setArtistModalOpen(false);
+              setSearchOpen(false);
               setMode("stage");
             }
           }}
@@ -1608,13 +1825,21 @@ export function MusicPlayer() {
             void (async () => {
               setArtistModalOpen(false);
               setSearching(true);
+              setSearchError(null);
               try {
                 const outcome = await engineSearch(`${activeArtist.name} radio`, 25);
                 const vis = visibleTracks(outcome.tracks, stablePolicy);
                 if (vis.length > 0) {
                   await play(vis[0], vis);
+                  setSearchOpen(false);
                   setMode("stage");
+                } else {
+                  setSearchError(`No playable radio tracks found for ${activeArtist.name}.`);
+                  setSearchOpen(true);
                 }
+              } catch {
+                setSearchError(`Couldn't start radio for ${activeArtist.name}.`);
+                setSearchOpen(true);
               } finally {
                 setSearching(false);
               }
@@ -1623,6 +1848,7 @@ export function MusicPlayer() {
           onPlayTrack={(track) => {
             void play(track, visibleModalArtistTracks);
             setArtistModalOpen(false);
+            setSearchOpen(false);
             setMode("stage");
           }}
           onQueueTrack={(track) => {
@@ -1665,6 +1891,29 @@ export function MusicPlayer() {
           artworkUrl={activeCollection.artworkUrl}
           tracks={visibleCollectionTracks}
           noteText={collectionNote?.text ?? null}
+          loadError={activeCollection.loadError}
+          onRetry={() =>
+            void openCollection({
+              browseId: activeCollection.browseId,
+              kind: activeCollection.kind,
+              title: activeCollection.title,
+              subtitle: activeCollection.subtitle,
+              artist: activeCollection.artist,
+              artworkUrl: activeCollection.artworkUrl,
+              isRemoteAccount: activeCollection.isRemoteAccount,
+            })
+          }
+          hiddenByFilter={collectionHiddenByFilter}
+          onOpenParentUnlock={
+            typeof unlockMusicParent === "function"
+              ? () => {
+                  collectionRequestIdRef.current += 1;
+                  setActiveCollection(null);
+                  setParentPinError(null);
+                  setParentPinOpen(true);
+                }
+              : undefined
+          }
           loading={collectionLoading}
           isRemoteAccount={activeCollection.isRemoteAccount}
           isParent={isParent}
@@ -1674,25 +1923,31 @@ export function MusicPlayer() {
           onPlayAll={() => {
             if (visibleCollectionTracks.length > 0) {
               void play(visibleCollectionTracks[0], visibleCollectionTracks);
+              collectionRequestIdRef.current += 1;
               setActiveCollection(null);
+              setSearchOpen(false);
               setMode("stage");
             }
           }}
           onShuffle={() => {
             if (visibleCollectionTracks.length > 0) {
-              const shuffled = [...visibleCollectionTracks].sort(() => Math.random() - 0.5);
+              const shuffled = shuffleTracks(visibleCollectionTracks, Math.random);
               void play(shuffled[0], shuffled);
+              collectionRequestIdRef.current += 1;
               setActiveCollection(null);
+              setSearchOpen(false);
               setMode("stage");
             }
           }}
           onQueueAll={() => {
             visibleCollectionTracks.forEach((t) => addToQueue(t));
+            collectionRequestIdRef.current += 1;
             setActiveCollection(null);
           }}
           onSaveToHousehold={
             createPlaylist && !activeCollection.isRemoteAccount
               ? () => {
+                  collectionRequestIdRef.current += 1;
                   setActiveCollection(null);
                   openPlaylistCreator(visibleCollectionTracks);
                 }
@@ -1714,7 +1969,9 @@ export function MusicPlayer() {
           }
           onPlayTrack={(track) => {
             void play(track, visibleCollectionTracks);
+            collectionRequestIdRef.current += 1;
             setActiveCollection(null);
+            setSearchOpen(false);
             setMode("stage");
           }}
           onQueueTrack={(track) => addToQueue(track)}
@@ -1742,7 +1999,10 @@ export function MusicPlayer() {
                 }
               : undefined
           }
-          onClose={() => setActiveCollection(null)}
+          onClose={() => {
+            collectionRequestIdRef.current += 1;
+            setActiveCollection(null);
+          }}
         />
       ) : null}
 
@@ -1880,9 +2140,10 @@ export function MusicPlayer() {
         }}
         onShuffle={(list) => {
           if (list.length > 0) {
-            const shuffled = [...list].sort(() => Math.random() - 0.5);
+            const shuffled = shuffleTracks(list, Math.random);
             void play(shuffled[0], shuffled);
             setSelectedPlaylistId(null);
+            setSearchOpen(false);
             setMode("stage");
           }
         }}
@@ -1896,6 +2157,11 @@ export function MusicPlayer() {
         }}
         onDeletePlaylist={(playlistId) => {
           deletePlaylist?.(playlistId);
+        }}
+        onOpenParentUnlock={() => {
+          setSelectedPlaylistId(null);
+          setParentPinError(null);
+          setParentPinOpen(true);
         }}
         onClose={() => setSelectedPlaylistId(null)}
       />

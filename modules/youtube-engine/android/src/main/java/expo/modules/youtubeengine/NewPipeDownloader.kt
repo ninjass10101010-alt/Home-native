@@ -24,6 +24,8 @@ class NewPipeDownloader(
   private val client: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(Engine.DOWNLOADER_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
     .readTimeout(Engine.DOWNLOADER_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+    .callTimeout(Engine.DOWNLOADER_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+    .retryOnConnectionFailure(true)
     .build()
 ) : Downloader() {
   override fun execute(request: Request): Response {

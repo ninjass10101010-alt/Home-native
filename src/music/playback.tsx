@@ -3,6 +3,7 @@ import { Directory, File, Paths } from "expo-file-system";
 import { AudioModule, useAudioPlayer, useAudioPlayerStatus } from "expo-audio";
 import type { AudioPlayer } from "expo-audio";
 import {
+  invalidateAudioCache,
   prefetchAudio,
   resolveAudio,
   subscribeStreamFormat,
@@ -229,15 +230,36 @@ function localFileFor(id: string): File {
 }
 
 /**
- * Resolve the playable URL on-device. Engine failures surface as the stable
- * JS-land code `resolve_failed`; the raw message is only for other errors.
+ * Resolve the playable URL on-device. Retries once after evicting the cache
+ * so an expired or broken cached URL never stalls playback. Engine failures
+ * surface as the stable JS-land code `resolve_failed`.
  */
-async function resolveStreamUrl(id: string): Promise<string> {
+async function resolveStreamUrl(
+  id: string,
+  options: { retry?: boolean } = {}
+): Promise<string> {
+  const allowRetry = options.retry !== false;
   try {
-    return (await resolveAudio(id)).url;
+    const resolved = await resolveAudio(id);
+    if (typeof resolved?.url === "string" && resolved.url.length > 0) {
+      return resolved.url;
+    }
+  } catch {
+    if (!allowRetry) throw new Error("resolve_failed");
+  }
+  if (!allowRetry) throw new Error("resolve_failed");
+  try {
+    if (typeof invalidateAudioCache === "function") {
+      invalidateAudioCache(id);
+    }
+    const retried = await resolveAudio(id);
+    if (typeof retried?.url === "string" && retried.url.length > 0) {
+      return retried.url;
+    }
   } catch {
     throw new Error("resolve_failed");
   }
+  throw new Error("resolve_failed");
 }
 
 export function PlaybackProvider({ children }: { children: React.ReactNode }) {
@@ -336,6 +358,8 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
    * and it is never touched by the callbacks the provider hands out.
    */
   const startingRef = React.useRef(false);
+  /** Monotonic token so stale in-flight starts/resolves cannot overwrite newer ones or resume after Stop. */
+  const startTokenRef = React.useRef(0);
   /**
    * The track whose finish the auto-advance has already handled.
    *
@@ -343,6 +367,33 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
    * bookkeeping below — never in a callback the provider hands out.
    */
   const finishedRef = React.useRef<string | null>(null);
+  /**
+   * Latched when a `didJustFinish: true` edge is consumed and only cleared
+   * once ExoPlayer reports `didJustFinish: false` again.
+   *
+   * Without this latch, a 0ms cached resolve flips `start.inFlight` back to
+   * false and bumps `start.seq` (clearing `finishedRef`) BEFORE native emits
+   * the new track's `didJustFinish: false`, causing the transport to skip
+   * tracks or race through a playlist.
+   */
+  const awaitingFinishResetRef = React.useRef(false);
+  /** Bounded consecutive auto-skip counter so an unplayable song does not stall a playlist. */
+  const consecutiveFailuresRef = React.useRef(0);
+  /** Track id already given a single cache-busted reload after an ExoPlayer runtime error. */
+  const retriedErrorTrackRef = React.useRef<string | null>(null);
+  /**
+   * Latched when a non-null `status.error` is handled and cleared only when
+   * ExoPlayer clears `status.error` back to null on the next source load.
+   * Prevents a single error from cascading through multiple tracks before
+   * native emits the new source's reset status.
+   */
+  const awaitingErrorResetRef = React.useRef(false);
+  /** `${start.seq}:${trackId}` already handled by the ExoPlayer error-recovery effect. */
+  const handledErrorSeqRef = React.useRef<string | null>(null);
+  const policyRef = React.useRef<ContentPolicy>({ isParent: false, filterOn: true, denied: [] });
+  const goToRef = React.useRef<
+    ((index: number, options?: { autoAdvance?: boolean }) => Promise<void>) | null
+  >(null);
   /**
    * The START bookkeeping, in state.
    *
@@ -390,19 +441,32 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
 
   React.useEffect(() => { playerRef.current = player; }, [player]);
   React.useEffect(() => { queueRef.current = queue; }, [queue]);
+  React.useEffect(() => { policyRef.current = policy; }, [policy]);
+  React.useEffect(() => {
+    if (playing) {
+      consecutiveFailuresRef.current = 0;
+      retriedErrorTrackRef.current = null;
+      handledErrorSeqRef.current = null;
+    }
+  }, [playing]);
 
   /**
-   * Pre-resolve the next 1–2 visible tracks in the queue in the background so
+   * Pre-resolve the next visible track in the queue in the background so
    * pressing Next or auto-advancing starts audio playback instantaneously.
+   *
+   * Skipped while casting (Cast always invalidates the cache for a fresh URL)
+   * and bounded to 1 track ahead so signed stream URLs stay fresh and YouTube
+   * extraction traffic remains gentle.
    */
   React.useEffect(() => {
+    if (castSinkRef.current) return;
     if (queue.index < 0 || queue.tracks.length <= 1) return;
     if (typeof prefetchAudio !== "function") return;
     const downloadedIds = new Set(downloads.map((d) => d.id));
     let cursor = queue.index;
     let count = 0;
     const seen = new Set<string>();
-    while (count < 2) {
+    while (count < 1) {
       const candidateIdx = findVisibleIndex(
         queue.tracks,
         cursor + 1,
@@ -598,6 +662,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
 
   const parkLocal = React.useCallback(
     async (track: MediaTrack) => {
+      const token = ++startTokenRef.current;
       // Fail closed on the way OUT too: a track the viewer may not see is
       // never loaded, even paused. Silence the tablet and drop the lock
       // screen instead.
@@ -615,11 +680,13 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         const local = localFileFor(track.id);
         source = local.exists
           ? { uri: local.uri }
-          : { uri: await resolveStreamUrl(track.id) };
+          : { uri: await resolveStreamUrl(track.id, { retry: false }) };
       } catch (e) {
+        if (token !== startTokenRef.current) return;
         setError(e instanceof Error ? e.message : "play_failed");
         return;
       }
+      if (token !== startTokenRef.current) return;
       try {
         playerRef.current.replace(source);
         playerRef.current.setActiveForLockScreen?.(false);
@@ -627,6 +694,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
         // The cast teardown that parks is fire-and-forget: a native player
         // throw must neither reject it nor read as "Couldn't stop casting."
       }
+      if (token !== startTokenRef.current) return;
       try {
         await playerRef.current.seekTo(0);
       } catch {
@@ -638,7 +706,8 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
   );
 
   const startTrack = React.useCallback(
-    async (track: MediaTrack) => {
+    async (track: MediaTrack, options?: { autoAdvance?: boolean }) => {
+      const token = ++startTokenRef.current;
       // A start is IN FLIGHT from here on: the finish flag that is still on
       // the screen belongs to the PREVIOUS track, so the transport must not
       // roll forward while the stream is being resolved.
@@ -655,11 +724,14 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           // local player is never replaced, started or given lock-screen
           // metadata. Every start path funnels through here.
           await sink(track);
+          if (token !== startTokenRef.current) return;
         } else {
           const local = localFileFor(track.id);
           const source = local.exists
             ? { uri: local.uri }
             : { uri: await resolveStreamUrl(track.id) };
+
+          if (token !== startTokenRef.current) return;
 
           // A cast session may have gone live while the stream was resolving
           // (the resolve is the only await on this path). The receiver owns
@@ -668,6 +740,7 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           const lateSink = castSinkRef.current;
           if (lateSink) {
             await lateSink(track);
+            if (token !== startTokenRef.current) return;
           } else {
             player.replace(source);
             player.play();
@@ -681,9 +754,36 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } catch (e) {
+        if (token !== startTokenRef.current) return;
         setError(e instanceof Error ? e.message : "play_failed");
+        if (options?.autoAdvance && !castSinkRef.current && consecutiveFailuresRef.current < 3) {
+          const latest = queueRef.current;
+          if (latest.tracks.length > 1) {
+            const nextIdx = nextIndex(latest, { auto: true });
+            const targetIdx =
+              nextIdx >= 0
+                ? findVisibleIndex(
+                    latest.tracks,
+                    nextIdx,
+                    policyRef.current,
+                    1,
+                    latest.repeat === "all"
+                  )
+                : -1;
+            if (targetIdx >= 0 && targetIdx !== latest.index) {
+              consecutiveFailuresRef.current += 1;
+              queueMicrotask(() => {
+                if (token === startTokenRef.current) {
+                  void goToRef.current?.(targetIdx, { autoAdvance: true });
+                }
+              });
+            }
+          }
+        }
       } finally {
-        setStart((s) => (s.inFlight ? { ...s, inFlight: false } : s));
+        if (token === startTokenRef.current) {
+          setStart((s) => (s.inFlight ? { ...s, inFlight: false } : s));
+        }
       }
     },
     [player, recordHistory]
@@ -698,7 +798,12 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       const list = visibleTracks(source, policy);
       if (list.length === 0) return;
       const index = Math.max(0, list.findIndex((item) => item.id === track.id));
-      setQueue(createQueue(list, index, settings.repeat));
+      consecutiveFailuresRef.current = 0;
+      retriedErrorTrackRef.current = null;
+      handledErrorSeqRef.current = null;
+      const nextQueue = createQueue(list, index, settings.repeat);
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
       await startTrack(list[index] ?? track);
     },
     [policy, settings.repeat, startTrack]
@@ -714,25 +819,42 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       const list = visibleTracks(tracks, policy);
       if (list.length === 0) return;
       const safe = Math.max(0, list.findIndex((track) => track.id === target.id));
-      setQueue(createQueue(list, safe, settings.repeat));
+      consecutiveFailuresRef.current = 0;
+      retriedErrorTrackRef.current = null;
+      handledErrorSeqRef.current = null;
+      const nextQueue = createQueue(list, safe, settings.repeat);
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
       await startTrack(list[safe]);
     },
     [policy, settings.repeat, startTrack]
   );
 
   const goTo = React.useCallback(
-    async (index: number) => {
+    async (index: number, options?: { autoAdvance?: boolean }) => {
       if (index < 0) return;
+      const latest = queueRef.current;
       // The transport SKIPS what the viewer may not see.
-      const target = findVisibleIndex(queue.tracks, index, policy, 1, false);
+      const target = findVisibleIndex(latest.tracks, index, policy, 1, false);
       if (target < 0) return;
-      const track = queue.tracks[target];
+      const track = latest.tracks[target];
       if (!track) return;
-      setQueue((q) => ({ ...q, index: target }));
-      await startTrack(track);
+      if (!options?.autoAdvance) {
+        consecutiveFailuresRef.current = 0;
+        retriedErrorTrackRef.current = null;
+        handledErrorSeqRef.current = null;
+      }
+      const nextQueue = { ...latest, index: target };
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
+      await startTrack(track, options);
     },
-    [policy, queue.tracks, startTrack]
+    [policy, startTrack]
   );
+
+  React.useEffect(() => {
+    goToRef.current = goTo;
+  }, [goTo]);
 
   const next = React.useCallback(async () => {
     if (queue.tracks.length === 0) return;
@@ -774,19 +896,22 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
    */
   const advanceForCast = React.useCallback(
     (auto: boolean): MediaTrack | null => {
-      if (queue.tracks.length === 0) return null;
-      const index = nextIndex(queue, { auto });
+      const latest = queueRef.current;
+      if (latest.tracks.length === 0) return null;
+      const index = nextIndex(latest, { auto });
       if (index < 0) return null;
       // NEVER move into a track the viewer may not see: the queue closure can
       // predate the policy change, so the gate is checked HERE too.
-      const target = findVisibleIndex(queue.tracks, index, policy, 1, queue.repeat === "all");
+      const target = findVisibleIndex(latest.tracks, index, policy, 1, latest.repeat === "all");
       if (target < 0) return null;
-      const track = queue.tracks[target];
+      const track = latest.tracks[target];
       if (!track) return null;
-      setQueue((q) => ({ ...q, index: target }));
+      const nextQueue = { ...latest, index: target };
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
       return track;
     },
-    [policy, queue]
+    [policy]
   );
 
   /**
@@ -795,16 +920,19 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
    * loads the returned track on the receiver.
    */
   const previousForCast = React.useCallback((): MediaTrack | null => {
-    if (queue.tracks.length === 0) return null;
-    const index = previousIndex(queue);
+    const latest = queueRef.current;
+    if (latest.tracks.length === 0) return null;
+    const index = previousIndex(latest);
     if (index < 0) return null;
-    const target = findVisibleIndex(queue.tracks, index, policy, -1, queue.repeat === "all");
+    const target = findVisibleIndex(latest.tracks, index, policy, -1, latest.repeat === "all");
     if (target < 0) return null;
-    const track = queue.tracks[target];
+    const track = latest.tracks[target];
     if (!track) return null;
-    setQueue((q) => ({ ...q, index: target }));
+    const nextQueue = { ...latest, index: target };
+    queueRef.current = nextQueue;
+    setQueue(nextQueue);
     return track;
-  }, [policy, queue]);
+  }, [policy]);
 
   const positionRef = React.useRef(position);
   React.useEffect(() => {
@@ -858,11 +986,17 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
   }, [start.seq]);
 
   React.useEffect(() => {
-    if (!status?.didJustFinish) return;
+    if (!status?.didJustFinish) {
+      awaitingFinishResetRef.current = false;
+      return;
+    }
+    if (castSinkRef.current) return;
+    if (awaitingFinishResetRef.current) return;
     if (startingRef.current) return;
     const key = current?.id ?? "none";
     if (finishedRef.current === key) return;
     finishedRef.current = key;
+    awaitingFinishResetRef.current = true;
     const index = nextIndex(queue, { auto: true });
     if (index < 0) {
       player.pause();
@@ -876,8 +1010,67 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
       player.pause();
       return;
     }
-    queueMicrotask(() => { void goTo(target); });
+    queueMicrotask(() => { void goTo(target, { autoAdvance: true }); });
   }, [current?.id, goTo, player, policy, queue, status?.didJustFinish]);
+
+  /**
+   * Native ExoPlayer runtime error recovery (e.g. expired/403 googlevideo URL
+   * or transient stream hiccup mid-playlist).
+   *
+   * 1. First failure on a track: bust its cached stream URL and reload ONCE.
+   * 2. Second failure on the same track: surface the error and, if playing a
+   *    multi-track queue, auto-skip to the next visible track (max 3 skips).
+   */
+  const statusError =
+    typeof status?.error === "string" && status.error.trim().length > 0
+      ? status.error
+      : null;
+
+  React.useEffect(() => {
+    if (!statusError) {
+      awaitingErrorResetRef.current = false;
+      return;
+    }
+    if (castSinkRef.current) return;
+    if (awaitingErrorResetRef.current) return;
+    if (startingRef.current || start.inFlight) return;
+    if (!current) return;
+    const seqKey = `${start.seq}:${current.id}`;
+    if (handledErrorSeqRef.current === seqKey) return;
+    handledErrorSeqRef.current = seqKey;
+    awaitingErrorResetRef.current = true;
+
+    if (retriedErrorTrackRef.current !== current.id) {
+      retriedErrorTrackRef.current = current.id;
+      if (typeof invalidateAudioCache === "function") {
+        invalidateAudioCache(current.id);
+      }
+      queueMicrotask(() => {
+        void startTrack(current, { autoAdvance: queue.tracks.length > 1 });
+      });
+      return;
+    }
+
+    retriedErrorTrackRef.current = null;
+    if (queue.tracks.length > 1 && consecutiveFailuresRef.current < 3) {
+      const index = nextIndex(queue, { auto: true });
+      const target =
+        index >= 0
+          ? findVisibleIndex(queue.tracks, index, policy, 1, queue.repeat === "all")
+          : -1;
+      if (target >= 0 && target !== queue.index) {
+        consecutiveFailuresRef.current += 1;
+        queueMicrotask(() => {
+          setError("play_failed");
+          void goTo(target, { autoAdvance: true });
+        });
+        return;
+      }
+    }
+    queueMicrotask(() => {
+      setError("play_failed");
+    });
+  }, [current, goTo, policy, queue, start.inFlight, start.seq, startTrack, statusError]);
 
   const toggle = React.useCallback(() => {
     // A live cast owns the sound: a surface that only knows `toggle` (the
@@ -1081,6 +1274,10 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
    * access to useCast()); this clears the provider's view of the playback.
    */
   const stopAndClear = React.useCallback(() => {
+    startTokenRef.current += 1;
+    consecutiveFailuresRef.current = 0;
+    retriedErrorTrackRef.current = null;
+    handledErrorSeqRef.current = null;
     try {
       playerRef.current.pause();
     } catch {
@@ -1091,7 +1288,10 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // A native throw must not escape.
     }
-    setQueue(createQueue([], -1));
+    setStart((s) => (s.inFlight ? { ...s, inFlight: false } : s));
+    const empty = createQueue([], -1);
+    queueRef.current = empty;
+    setQueue(empty);
     setError(null);
   }, []);
 
@@ -1114,10 +1314,14 @@ export function PlaybackProvider({ children }: { children: React.ReactNode }) {
   );
   const visiblePlaylists = React.useMemo(
     () =>
-      rawPlaylists.map((pl) => ({
-        ...pl,
-        tracks: visibleTracks(pl.tracks, policy),
-      })),
+      rawPlaylists.map((pl) => {
+        const vis = visibleTracks(pl.tracks, policy);
+        return {
+          ...pl,
+          tracks: vis,
+          hiddenTrackCount: Math.max(0, pl.tracks.length - vis.length),
+        };
+      }),
     [rawPlaylists, policy]
   );
 

@@ -513,6 +513,36 @@ export const SearchResults = React.memo(function SearchResults({
           onSelectArtist={(artist) => onSelectArtist(artist)}
         />
       ) : null}
+
+      {searchFilter === "songs" && (topArtist ? popularTracks.length === 0 : tracks.length === 0) ? (
+        <Text
+          testID="music-search-filter-empty"
+          style={{ color: tokens.label2, ...TYPOGRAPHY.body, paddingVertical: 16, textAlign: "center" }}
+        >
+          No songs found for this search.
+        </Text>
+      ) : searchFilter === "artists" && !topArtist && mergedArtists.length === 0 ? (
+        <Text
+          testID="music-search-filter-empty"
+          style={{ color: tokens.label2, ...TYPOGRAPHY.body, paddingVertical: 16, textAlign: "center" }}
+        >
+          No artists found for this search.
+        </Text>
+      ) : searchFilter === "albums" && mergedAlbums.length === 0 ? (
+        <Text
+          testID="music-search-filter-empty"
+          style={{ color: tokens.label2, ...TYPOGRAPHY.body, paddingVertical: 16, textAlign: "center" }}
+        >
+          No albums found for this search.
+        </Text>
+      ) : searchFilter === "playlists" && mergedPlaylists.length === 0 ? (
+        <Text
+          testID="music-search-filter-empty"
+          style={{ color: tokens.label2, ...TYPOGRAPHY.body, paddingVertical: 16, textAlign: "center" }}
+        >
+          No playlists found for this search.
+        </Text>
+      ) : null}
     </View>
   );
 });

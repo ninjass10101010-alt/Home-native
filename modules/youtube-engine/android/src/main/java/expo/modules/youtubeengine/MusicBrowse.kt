@@ -17,6 +17,18 @@ object MusicBrowse {
   private const val PAGE_TYPE_ALBUM = "MUSIC_PAGE_TYPE_ALBUM"
   private const val PAGE_TYPE_PLAYLIST = "MUSIC_PAGE_TYPE_PLAYLIST"
 
+  /**
+   * Official YouTube Music item video types that carry YouTube's explicit badge
+   * when explicit and stay playable (`explicit = false`) when unbadged.
+   * User uploads (`MUSIC_VIDEO_TYPE_UGC`) and unknown video types still stay
+   * unrated (`explicit = null`, fail closed).
+   */
+  private val PLAYABLE_UNBADGED_VIDEO_TYPES = setOf(
+    "MUSIC_VIDEO_TYPE_ATV",
+    "MUSIC_VIDEO_TYPE_OMV",
+    "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC",
+  )
+
   fun browseArtist(browseId: String, client: OkHttpClient): Map<String, Any?> {
     val trimmed = browseId.trim()
     if (trimmed.isEmpty()) throw IllegalArgumentException("${REASON_PREFIX}empty_id")
@@ -56,7 +68,12 @@ object MusicBrowse {
       browseId.startsWith("PL") ||
         browseId.startsWith("RDCLAK5uy_") ||
         browseId.startsWith("OLAK5uy_") ||
-        browseId.startsWith("LL") -> "VL$browseId"
+        browseId.startsWith("RDAT") ||
+        browseId.startsWith("RDAMPL") ||
+        browseId.startsWith("RDTMAK") ||
+        browseId.startsWith("FL") ||
+        browseId.startsWith("LL") ||
+        browseId == "LM" -> "VL$browseId"
       else -> browseId
     }
   }
@@ -66,13 +83,24 @@ object MusicBrowse {
       "{\"context\":{\"client\":{\"clientName\":\"${MusicSearch.CLIENT_NAME}\"," +
         "\"clientVersion\":\"${MusicSearch.CLIENT_VERSION}\",\"hl\":\"en\",\"gl\":\"US\"}}," +
         "\"browseId\":\"${MusicSearch.escape(browseId)}\"}"
-    return MusicSearch.postInnertube(ENDPOINT, body, client, REASON_PREFIX)
+    return try {
+      MusicSearch.postInnertube(ENDPOINT, body, client, REASON_PREFIX)
+    } catch (error: java.io.IOException) {
+      // Retry once on transient network / 5xx errors; never retry 4xx client rejections.
+      val msg = error.message.orEmpty()
+      val is4xx = msg.startsWith("${REASON_PREFIX}http_4")
+      if (is4xx) throw error
+      MusicSearch.postInnertube(ENDPOINT, body, client, REASON_PREFIX)
+    }
   }
 
   fun parseArtistProfile(browseId: String, json: JsonObject): Map<String, Any?> {
     val headerObj = json["header"] as? JsonObject
     val header = (headerObj?.get("musicImmersiveHeaderRenderer") as? JsonObject)
       ?: (headerObj?.get("musicVisualHeaderRenderer") as? JsonObject)
+      ?: (headerObj?.get("musicHeaderRenderer") as? JsonObject)
+      ?: (headerObj?.get("musicDetailHeaderRenderer") as? JsonObject)
+      ?: (headerObj?.get("musicResponsiveHeaderRenderer") as? JsonObject)
       ?: headerObj
     val name = MusicSearch.runsText(header?.get("title")) ?: ""
     val audienceText = MusicSearch.runsText(header?.get("monthlyListenerCount"))
@@ -100,7 +128,8 @@ object MusicBrowse {
 
     val sections = extractArtistSections(json)
     for (sec in sections) {
-      val shelf = sec["musicShelfRenderer"] as? JsonObject
+      val shelf = (sec["musicShelfRenderer"] as? JsonObject)
+        ?: (sec["musicPlaylistShelfRenderer"] as? JsonObject)
       if (shelf != null) {
         if (topSongsBrowseId == null) {
           topSongsBrowseId = MusicSearch.browseTargetOfEndpoint(
@@ -131,7 +160,9 @@ object MusicBrowse {
           val row = it["musicTwoRowItemRenderer"] as? JsonObject ?: continue
           val rowTitle = MusicSearch.runsText(row["title"]) ?: continue
           val rowSub = MusicSearch.runsText(row["subtitle"]) ?: ""
-          val target = MusicSearch.browseTargetOfEndpoint(row["navigationEndpoint"] as? JsonObject) ?: continue
+          val target = MusicSearch.browseTargetOfEndpoint(row["navigationEndpoint"] as? JsonObject)
+            ?: MusicSearch.runsBrowseTarget(MusicSearch.runsList(row["title"]))
+            ?: continue
           val targetId = target.first
           val pageType = target.second
           val thumb = MusicSearch.thumbnailUrl(row)
@@ -211,26 +242,35 @@ object MusicBrowse {
     json: JsonObject,
     overrideArtist: String = "",
   ): Map<String, Any?> {
-    val kind = if (browseId.startsWith("MPREb_")) "album" else "playlist"
     val header = findCollectionHeader(json)
     val title = MusicSearch.runsText(header?.get("title")) ?: ""
     val subOne = MusicSearch.runsText(header?.get("subtitle")) ?: ""
     val subTwo = MusicSearch.runsText(header?.get("secondSubtitle")) ?: ""
     val subtitle = listOf(subOne, subTwo).filter { it.isNotEmpty() }.joinToString(" • ")
+    val subOneKind = subOne.split("•").firstOrNull()?.trim()?.lowercase()
+    val kind = if (browseId.startsWith("MPREb_") || subOneKind in setOf("album", "single", "ep")) {
+      "album"
+    } else {
+      "playlist"
+    }
     val artist = MusicSearch.runsText(header?.get("straplineTextOne"))
       ?: overrideArtist
     val artworkUrl = header?.let { MusicSearch.thumbnailUrl(it) }
 
+    val primaryRoot = extractCollectionTracksRoot(json)
+    val candidateItems = (primaryRoot?.let { MusicSearch.collectMusicItems(it) } ?: emptyList())
+      .ifEmpty { MusicSearch.collectMusicItems(json) }
+
     val tracks = mutableListOf<Map<String, Any?>>()
     val seenIds = HashSet<String>()
-    for (item in MusicSearch.collectMusicItems(json)) {
+    for (item in candidateItems) {
       if (tracks.size >= 100) break
       val explicitValue: Boolean? = if (kind == "album") {
         MusicSearch.hasExplicitBadge(item)
       } else {
         when {
           MusicSearch.hasExplicitBadge(item) -> true
-          MusicSearch.musicVideoTypeOf(item) == "MUSIC_VIDEO_TYPE_ATV" -> false
+          MusicSearch.musicVideoTypeOf(item) in PLAYABLE_UNBADGED_VIDEO_TYPES -> false
           else -> null
         }
       }
@@ -261,10 +301,49 @@ object MusicBrowse {
     )
   }
 
+  private fun extractCollectionTracksRoot(json: JsonObject): JsonObject? {
+    val contents = json["contents"] as? JsonObject ?: return null
+    val two = contents["twoColumnBrowseResultsRenderer"] as? JsonObject
+    if (two != null) {
+      val secondary = two["secondaryContents"] as? JsonObject
+      if (secondary != null) return secondary
+      val tabs = (two["tabs"] as? JsonArray)?.filterIsInstance<JsonObject>()
+      val firstTab = tabs?.firstOrNull()?.get("tabRenderer") as? JsonObject
+      val content = firstTab?.get("content") as? JsonObject
+      if (content != null) return content
+    }
+    val single = contents["singleColumnBrowseResultsRenderer"] as? JsonObject
+    if (single != null) {
+      val tabs = (single["tabs"] as? JsonArray)?.filterIsInstance<JsonObject>()
+      val firstTab = tabs?.firstOrNull()?.get("tabRenderer") as? JsonObject
+      val content = firstTab?.get("content") as? JsonObject
+      if (content != null) return content
+    }
+    return null
+  }
+
   private fun extractArtistSections(json: JsonObject): List<JsonObject> {
     val contents = json["contents"] as? JsonObject ?: return emptyList()
-    val single = contents["singleColumnBrowseResultsRenderer"] as? JsonObject ?: return emptyList()
-    val tabs = (single["tabs"] as? JsonArray)?.filterIsInstance<JsonObject>() ?: return emptyList()
+    val single = contents["singleColumnBrowseResultsRenderer"] as? JsonObject
+    if (single != null) {
+      val sections = sectionListContentsFromTabs(single)
+      if (sections.isNotEmpty()) return sections
+    }
+    val two = contents["twoColumnBrowseResultsRenderer"] as? JsonObject
+    if (two != null) {
+      val secondary = two["secondaryContents"] as? JsonObject
+      val secondaryList = secondary?.get("sectionListRenderer") as? JsonObject
+      val secondaryContents = (secondaryList?.get("contents") as? JsonArray)
+        ?.filterIsInstance<JsonObject>()
+        .orEmpty()
+      if (secondaryContents.isNotEmpty()) return secondaryContents
+      return sectionListContentsFromTabs(two)
+    }
+    return emptyList()
+  }
+
+  private fun sectionListContentsFromTabs(renderer: JsonObject): List<JsonObject> {
+    val tabs = (renderer["tabs"] as? JsonArray)?.filterIsInstance<JsonObject>() ?: return emptyList()
     val tabRenderer = tabs.firstOrNull()?.get("tabRenderer") as? JsonObject ?: return emptyList()
     val content = tabRenderer["content"] as? JsonObject ?: return emptyList()
     val sectionList = content["sectionListRenderer"] as? JsonObject ?: return emptyList()

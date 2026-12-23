@@ -35,6 +35,9 @@ export function ArtistModal({
   artworkUrl,
   tracks,
   profile = null,
+  noteText = null,
+  hiddenByFilter = false,
+  onOpenParentUnlock,
   loading,
   isFavorite,
   isParent = false,
@@ -60,6 +63,9 @@ export function ArtistModal({
   artworkUrl?: string | null;
   tracks: MediaTrack[];
   profile?: ArtistProfile | null;
+  noteText?: string | null;
+  hiddenByFilter?: boolean;
+  onOpenParentUnlock?: () => void;
   loading: boolean;
   isFavorite: boolean;
   isParent?: boolean;
@@ -317,9 +323,37 @@ export function ArtistModal({
                   <ActivityIndicator color={tokens.accent} />
                 </View>
               ) : displayTracks.length === 0 ? (
-                <Text style={{ color: tokens.label3, fontSize: TYPOGRAPHY.label.fontSize, textAlign: "center", paddingVertical: 16 }}>
-                  No tracks found for this artist.
-                </Text>
+                <View style={{ alignItems: "center", gap: 12, paddingVertical: 16 }}>
+                  <Text
+                    testID="music-artist-empty-note"
+                    style={{ color: tokens.label2, fontSize: TYPOGRAPHY.body.fontSize, textAlign: "center" }}
+                  >
+                    {noteText ?? "No tracks found for this artist."}
+                  </Text>
+                  {hiddenByFilter && onOpenParentUnlock ? (
+                    <Pressable
+                      testID="music-artist-parent-unlock"
+                      accessibilityRole="button"
+                      accessibilityLabel="Unlock Parent Mode"
+                      onPress={() => {
+                        hapticTap();
+                        onOpenParentUnlock();
+                      }}
+                      style={{
+                        minHeight: 64,
+                        paddingHorizontal: 22,
+                        borderRadius: 16,
+                        backgroundColor: tokens.accent,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text style={{ color: tokens.onAccent, fontSize: TYPOGRAPHY.body.fontSize, fontWeight: "800" }}>
+                        Unlock Parent Mode
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
               ) : (
                 <ScrollView nestedScrollEnabled showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
                   {displayTracks.map((t, idx) => {
@@ -1064,6 +1098,7 @@ export function PlaylistDetailModal({
   onPlayTrack,
   onRemoveTrack,
   onDeletePlaylist,
+  onOpenParentUnlock,
   onClose,
 }: {
   visible: boolean;
@@ -1074,9 +1109,11 @@ export function PlaylistDetailModal({
   onPlayTrack: (track: MediaTrack, list: MediaTrack[]) => void;
   onRemoveTrack: (playlistId: string, trackId: string) => void;
   onDeletePlaylist: (playlistId: string) => void;
+  onOpenParentUnlock?: () => void;
   onClose: () => void;
 }) {
   if (!playlist) return null;
+  const hiddenByFilter = playlist.tracks.length === 0 && (playlist.hiddenTrackCount ?? 0) > 0;
   return (
     <Modal
       visible={visible}
@@ -1144,9 +1181,39 @@ export function PlaylistDetailModal({
         </View>
 
         {playlist.tracks.length === 0 ? (
-          <Text style={{ color: tokens.label2, fontSize: TYPOGRAPHY.body.fontSize, paddingVertical: 12 }}>
-            No tracks in this playlist yet. Tap the playlist button on any song to add it here.
-          </Text>
+          <View style={{ alignItems: "center", gap: 12, paddingVertical: 12 }}>
+            <Text
+              testID="music-playlist-empty-note"
+              style={{ color: tokens.label2, fontSize: TYPOGRAPHY.body.fontSize, textAlign: "center" }}
+            >
+              {hiddenByFilter
+                ? "Songs in this playlist are hidden by the kid-safe filter."
+                : "No tracks in this playlist yet. Tap the playlist button on any song to add it here."}
+            </Text>
+            {hiddenByFilter && onOpenParentUnlock ? (
+              <Pressable
+                testID="music-playlist-parent-unlock"
+                accessibilityRole="button"
+                accessibilityLabel="Unlock Parent Mode"
+                onPress={() => {
+                  hapticTap();
+                  onOpenParentUnlock();
+                }}
+                style={{
+                  minHeight: 64,
+                  paddingHorizontal: 22,
+                  borderRadius: 16,
+                  backgroundColor: tokens.accent,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: tokens.onAccent, fontSize: TYPOGRAPHY.body.fontSize, fontWeight: "800" }}>
+                  Unlock Parent Mode
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         ) : (
           <ScrollView style={{ maxHeight: 340 }} contentContainerStyle={{ gap: 8 }}>
             {playlist.tracks.map((track) => (
@@ -1355,6 +1422,10 @@ export function CollectionDetailModal({
   artworkUrl,
   tracks,
   noteText = null,
+  loadError = null,
+  onRetry,
+  hiddenByFilter = false,
+  onOpenParentUnlock,
   loading,
   isRemoteAccount = false,
   isParent = false,
@@ -1382,6 +1453,10 @@ export function CollectionDetailModal({
   artworkUrl: string | null;
   tracks: readonly CollectionTrackItem[];
   noteText?: string | null;
+  loadError?: string | null;
+  onRetry?: () => void;
+  hiddenByFilter?: boolean;
+  onOpenParentUnlock?: () => void;
   loading: boolean;
   isRemoteAccount?: boolean;
   isParent?: boolean;
@@ -1598,13 +1673,71 @@ export function CollectionDetailModal({
           <View style={{ paddingVertical: 28, alignItems: "center" }}>
             <ActivityIndicator color={tokens.accent} />
           </View>
+        ) : loadError ? (
+          <View style={{ alignItems: "center", gap: 12, paddingVertical: 16 }}>
+            <Text
+              testID="music-collection-error"
+              accessibilityRole="alert"
+              style={{ color: tokens.label2, fontSize: TYPOGRAPHY.body.fontSize, textAlign: "center" }}
+            >
+              {loadError}
+            </Text>
+            {onRetry ? (
+              <Pressable
+                testID="music-collection-retry"
+                accessibilityRole="button"
+                accessibilityLabel={`Retry loading ${title || kind}`}
+                onPress={() => {
+                  hapticTap();
+                  onRetry();
+                }}
+                style={{
+                  minHeight: 64,
+                  paddingHorizontal: 22,
+                  borderRadius: 16,
+                  backgroundColor: tokens.accent,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: tokens.onAccent, fontSize: TYPOGRAPHY.body.fontSize, fontWeight: "800" }}>
+                  Retry
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         ) : tracks.length === 0 ? (
-          <Text
-            testID="music-collection-empty-note"
-            style={{ color: tokens.label2, fontSize: TYPOGRAPHY.body.fontSize, textAlign: "center", paddingVertical: 16 }}
-          >
-            {noteText ?? "No playable songs found here."}
-          </Text>
+          <View style={{ alignItems: "center", gap: 12, paddingVertical: 16 }}>
+            <Text
+              testID="music-collection-empty-note"
+              style={{ color: tokens.label2, fontSize: TYPOGRAPHY.body.fontSize, textAlign: "center" }}
+            >
+              {noteText ?? "No playable songs found here."}
+            </Text>
+            {hiddenByFilter && onOpenParentUnlock ? (
+              <Pressable
+                testID="music-collection-parent-unlock"
+                accessibilityRole="button"
+                accessibilityLabel="Unlock Parent Mode"
+                onPress={() => {
+                  hapticTap();
+                  onOpenParentUnlock();
+                }}
+                style={{
+                  minHeight: 64,
+                  paddingHorizontal: 22,
+                  borderRadius: 16,
+                  backgroundColor: tokens.accent,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: tokens.onAccent, fontSize: TYPOGRAPHY.body.fontSize, fontWeight: "800" }}>
+                  Unlock Parent Mode
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         ) : (
           <ScrollView nestedScrollEnabled style={{ maxHeight: 380 }} contentContainerStyle={{ gap: 8 }}>
             {tracks.map((track, idx) => {

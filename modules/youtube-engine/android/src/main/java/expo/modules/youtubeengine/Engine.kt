@@ -7,6 +7,7 @@ import okhttp3.OkHttpClient
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.util.concurrent.Callable
@@ -19,7 +20,58 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.io.File
 
-private val AUDIO_ITAG_PREFERENCE = listOf(140, 251, 139, 249)
+internal val AUDIO_ITAG_PREFERENCE = listOf(140, 141, 139, 251, 250, 249)
+
+internal data class AudioStreamCandidate(
+  val itag: Int,
+  val mimeType: String?,
+  val averageBitrate: Int,
+  val isUrl: Boolean,
+  val hasContent: Boolean,
+  val isOriginalOrUntagged: Boolean,
+)
+
+internal fun selectBestAudioIndex(candidates: List<AudioStreamCandidate>): Int? {
+  if (candidates.isEmpty()) return null
+  val indexed = candidates.withIndex().toList()
+  // Never fall back to non-URL/manifest streams (DASH XML) — passing a manifest
+  // body as a media URL fails immediately on both ExoPlayer and Cast receivers.
+  val direct = indexed.filter { it.value.isUrl && it.value.hasContent }
+  if (direct.isEmpty()) return null
+  val preferredTrack = direct.filter { it.value.isOriginalOrUntagged }.ifEmpty { direct }
+  for (itag in AUDIO_ITAG_PREFERENCE) {
+    preferredTrack.firstOrNull { it.value.itag == itag }?.let { return it.index }
+  }
+  val mp4Best = preferredTrack
+    .filter { (it.value.mimeType ?: "").lowercase().startsWith("audio/mp4") }
+    .maxByOrNull { it.value.averageBitrate }
+  if (mp4Best != null) return mp4Best.index
+  return preferredTrack.maxByOrNull { it.value.averageBitrate }?.index
+}
+
+private val STREAM_EXPIRE_PARAM_RE = Regex("""(?:[?&])expire=(\d{9,12})(?:&|$)""")
+internal const val DEFAULT_STREAM_TTL_MS = 30 * 60 * 1000L
+internal const val MAX_STREAM_TTL_MS = 2 * 60 * 60 * 1000L
+
+/**
+ * Computes the stream URL's real expiration timestamp in epoch milliseconds.
+ *
+ * Reads YouTube's signed `expire=<unixSeconds>` query parameter whenever
+ * present, capped at [MAX_STREAM_TTL_MS] so cached URLs never go stale over
+ * long listening sessions. Returns `0L` if the URL is already expired, and
+ * falls back to [DEFAULT_STREAM_TTL_MS] when no `expire` param is present.
+ */
+internal fun parseStreamExpiryMillis(
+  url: String,
+  nowMs: Long = System.currentTimeMillis(),
+): Long {
+  val match = STREAM_EXPIRE_PARAM_RE.find(url)
+  val expireSeconds = match?.groupValues?.getOrNull(1)?.toLongOrNull()
+    ?: return nowMs + DEFAULT_STREAM_TTL_MS
+  val expireMs = expireSeconds * 1000L
+  if (expireMs <= nowMs) return 0L
+  return minOf(expireMs, nowMs + MAX_STREAM_TTL_MS)
+}
 
 /**
  * The stream's average bitrate in BITS per second.
@@ -50,17 +102,20 @@ object Engine {
    */
   internal const val BADGE_CONNECT_TIMEOUT_SECONDS = 5L
   internal const val BADGE_READ_TIMEOUT_SECONDS = 8L
+  internal const val BADGE_CALL_TIMEOUT_SECONDS = 15L
 
   /**
    * The NewPipe transport's timeouts, in seconds.
    *
    * This transport also carries the playback resolution (`StreamInfo.getInfo`
    * makes two to three sequential requests), and a resolution that used to
-   * succeed on a slow link must not start failing: so these stay generous.
-   * The short timeouts above belong to the badge client alone.
+   * succeed on a slow link must not start failing: so these stay generous,
+   * with a hard overall call timeout so a stalled socket can never pin a
+   * worker thread indefinitely.
    */
   internal const val DOWNLOADER_CONNECT_TIMEOUT_SECONDS = 10L
   internal const val DOWNLOADER_READ_TIMEOUT_SECONDS = 20L
+  internal const val DOWNLOADER_CALL_TIMEOUT_SECONDS = 30L
 
   /**
    * The fallback search's own deadline, in seconds.
@@ -91,6 +146,31 @@ object Engine {
     Thread(runnable, "youtube-engine-${threadCounter.incrementAndGet()}").apply {
       isDaemon = true
     }
+  }
+
+  /**
+   * Dedicated pool for fast innertube search/artist/playlist browse calls so
+   * opening a playlist or running search can never queue behind slow NewPipe
+   * stream extractions or background prefetches.
+   */
+  private val browseExecutor: ExecutorService = Executors.newFixedThreadPool(4) { runnable ->
+    Thread(runnable, "youtube-engine-browse-${threadCounter.incrementAndGet()}").apply {
+      isDaemon = true
+    }
+  }
+
+  private data class CachedRelated(
+    val tracks: List<Map<String, Any?>>,
+    val expiresAtMs: Long,
+  )
+
+  private const val RELATED_CACHE_LIMIT = 50
+  private const val RELATED_CACHE_TTL_MS = 10 * 60 * 1000L
+
+  private val relatedCacheLock = Any()
+  private val relatedFromStreamCache = object : LinkedHashMap<String, CachedRelated>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedRelated>?): Boolean =
+      size > RELATED_CACHE_LIMIT
   }
 
   /**
@@ -132,6 +212,8 @@ object Engine {
   private val badgeClient: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(BADGE_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
     .readTimeout(BADGE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+    .callTimeout(BADGE_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+    .retryOnConnectionFailure(true)
     .build()
 
   /**
@@ -216,9 +298,15 @@ object Engine {
    * — but only after the rejection, because a promise nobody settles hangs
    * the caller forever.
    */
-  internal fun onEngineThread(promise: Promise, block: () -> Any?) {
+  internal fun onEngineThread(promise: Promise, block: () -> Any?) =
+    runOnPool(engineExecutor, promise, block)
+
+  internal fun onBrowseThread(promise: Promise, block: () -> Any?) =
+    runOnPool(browseExecutor, promise, block)
+
+  private fun runOnPool(executor: ExecutorService, promise: Promise, block: () -> Any?) {
     try {
-      engineExecutor.execute {
+      executor.execute {
         try {
           promise.resolve(block())
         } catch (cancellation: CancellationException) {
@@ -236,10 +324,11 @@ object Engine {
   }
 
   /**
-   * Searches YouTube Music for tracks, off Expo's shared async queue.
+   * Searches YouTube Music for tracks, off Expo's shared async queue and
+   * isolated from stream resolution threads.
    */
   fun searchAsync(query: String, limit: Int, promise: Promise) =
-    onEngineThread(promise) { search(query, limit) }
+    onBrowseThread(promise) { search(query, limit) }
 
   /**
    * Resolves an audio stream, off Expo's shared async queue.
@@ -255,16 +344,17 @@ object Engine {
 
   /**
    * Fetches a YouTube Music artist profile (top songs, albums, singles, playlists,
-   * related artists) off Expo's shared async queue.
+   * related artists) on the browse pool so it never blocks behind stream resolution.
    */
   fun browseArtistAsync(browseId: String, promise: Promise) =
-    onEngineThread(promise) { browseArtist(browseId) }
+    onBrowseThread(promise) { browseArtist(browseId) }
 
   /**
-   * Fetches a YouTube Music album or playlist tracklist off Expo's shared async queue.
+   * Fetches a YouTube Music album or playlist tracklist on the browse pool so
+   * opening a playlist never stalls behind stream resolution or prefetching.
    */
   fun browseCollectionAsync(browseId: String, promise: Promise) =
-    onEngineThread(promise) { browseCollection(browseId) }
+    onBrowseThread(promise) { browseCollection(browseId) }
 
   /**
    * Reads the artwork's own colours, off Expo's shared async queue and off
@@ -434,46 +524,88 @@ object Engine {
   }
 
   private fun pickAudio(streams: List<AudioStream>): AudioStream? {
-    for (itag in AUDIO_ITAG_PREFERENCE) {
-      streams.firstOrNull { it.itag == itag }?.let { return it }
+    val candidates = streams.map { stream ->
+      val url = stream.content.orEmpty().ifBlank {
+        @Suppress("DEPRECATION")
+        stream.url.orEmpty()
+      }.trim()
+      val isHttpUrl = url.startsWith("https://", ignoreCase = true) ||
+        url.startsWith("http://", ignoreCase = true)
+      AudioStreamCandidate(
+        itag = stream.itag,
+        mimeType = stream.format?.mimeType,
+        averageBitrate = stream.averageBitrate,
+        isUrl = stream.isUrl && isHttpUrl,
+        hasContent = isHttpUrl,
+        isOriginalOrUntagged = stream.audioTrackType == null ||
+          stream.audioTrackType == AudioTrackType.ORIGINAL,
+      )
     }
-    return streams.maxByOrNull { it.averageBitrate }
+    return selectBestAudioIndex(candidates)?.let { streams[it] }
   }
 
-  fun related(id: String): List<Map<String, Any?>> {
-    ensureInit()
-    val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$id")
-    return info.relatedStreams
+  private fun mapRelated(info: StreamInfo): List<Map<String, Any?>> =
+    info.relatedStreams
       .filterIsInstance<StreamInfoItem>()
       .map { it.toFallbackTrack() }
       .filter { (it["id"] as? String).orEmpty().length == 11 }
       .take(25)
+
+  private fun cacheRelated(id: String, tracks: List<Map<String, Any?>>) {
+    if (tracks.isEmpty()) return
+    synchronized(relatedCacheLock) {
+      relatedFromStreamCache[id] = CachedRelated(
+        tracks = tracks,
+        expiresAtMs = System.currentTimeMillis() + RELATED_CACHE_TTL_MS,
+      )
+    }
+  }
+
+  private fun getCachedRelated(id: String): List<Map<String, Any?>>? {
+    val now = System.currentTimeMillis()
+    synchronized(relatedCacheLock) {
+      val entry = relatedFromStreamCache[id] ?: return null
+      if (entry.expiresAtMs <= now) {
+        relatedFromStreamCache.remove(id)
+        return null
+      }
+      return entry.tracks
+    }
+  }
+
+  fun related(id: String): List<Map<String, Any?>> {
+    ensureInit()
+    getCachedRelated(id)?.let { return it }
+    val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$id")
+    val tracks = mapRelated(info)
+    cacheRelated(id, tracks)
+    return tracks
   }
 
   /**
    * Resolves one track's playable audio stream.
    *
-   * The answer carries the stream's OWN truth — the container, the codec and
-   * the average bitrate — so the Now Playing screen's codec chip can state
-   * what is really playing instead of guessing. The bitrate and the codec are
-   * the stream's own readings (NewPipe's `averageBitrate` and `codec`), and
-   * either may be null: a stream that reports none reports none, and the chip
-   * then stays quiet rather than inventing a number.
-   *
-   * The container stays EXACTLY as it was: the cast path sends it to the
-   * receiver, and that contract is byte-identical to what it always was.
+   * Also populates [relatedFromStreamCache] from the same [StreamInfo] payload
+   * so the Now Playing "More Like This" shelf does not trigger a second
+   * duplicate YouTube extraction for the same video.
    */
   fun resolveAudio(id: String): Map<String, Any?> {
     ensureInit()
     val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$id")
+    cacheRelated(id, mapRelated(info))
     val chosen = pickAudio(info.audioStreams)
       ?: throw IllegalStateException("no_audio_stream")
+    val resolvedUrl = chosen.content.orEmpty().ifBlank {
+      @Suppress("DEPRECATION")
+      chosen.url.orEmpty()
+    }.trim()
+    if (resolvedUrl.isBlank()) throw IllegalStateException("no_audio_stream")
     return mapOf(
-      "url" to chosen.url,
+      "url" to resolvedUrl,
       "mimeType" to (chosen.format?.mimeType ?: "audio/mp4").substringBefore(";").trim(),
       "contentLength" to null,
       "durationSeconds" to info.duration.takeIf { it >= 0L },
-      "expiresAt" to (System.currentTimeMillis() + 6 * 60 * 60 * 1000L),
+      "expiresAt" to parseStreamExpiryMillis(resolvedUrl),
       "bitrate" to audioBitrateBitsPerSecond(chosen.averageBitrate),
       "codec" to chosen.codec
     )

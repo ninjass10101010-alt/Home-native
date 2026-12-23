@@ -58,3 +58,19 @@ test("castStatusAction turns only real endings into advances", () => {
 test("castErrorCopy names the target and never leaks a URL", () => {
   expect(castErrorCopy("Living Room")).toBe("Couldn't cast to Living Room.");
 });
+
+test("toTargets detects speaker groups and sorts them before individual speakers", () => {
+  expect(
+    toTargets([
+      { deviceId: "sp2", friendlyName: "Bedroom Speaker", capabilities: ["AudioOut"], modelName: "Nest Mini" },
+      { deviceId: "grp1", friendlyName: "Whole Home", capabilities: ["AudioOut", "MultizoneGroup"], modelName: "Google Cast Group" },
+      { deviceId: "sp1", friendlyName: "Kitchen Speaker", capabilities: ["AudioOut"], modelName: "Nest Audio" },
+      { deviceId: "grp2", friendlyName: "Downstairs", capabilities: ["AudioOut"], modelName: "Speaker Group" },
+    ])
+  ).toEqual([
+    { id: "grp2", name: "Downstairs", isGroup: true, modelName: "Speaker Group" },
+    { id: "grp1", name: "Whole Home", isGroup: true, modelName: "Google Cast Group" },
+    { id: "sp2", name: "Bedroom Speaker", modelName: "Nest Mini" },
+    { id: "sp1", name: "Kitchen Speaker", modelName: "Nest Audio" },
+  ]);
+});

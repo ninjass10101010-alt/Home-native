@@ -57,6 +57,8 @@ object MusicSearch {
 
   internal val JSON_MEDIA_TYPE = "application/json".toMediaType()
   private val YEAR_RE = Regex("^\\d{4}$")
+  private val PLAY_COUNT_RE = Regex("^[\\d.,]+\\s*[kmb]?\\s*(plays?|views?|listeners?)$", RegexOption.IGNORE_CASE)
+  private const val DISPLAY_POLICY_GREY_OUT = "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT"
 
   /** The item kinds YouTube prints in the second column ("Song • Eminem"). */
   private val ITEM_KINDS = setOf(
@@ -137,6 +139,7 @@ object MusicSearch {
     useExplicitOverride: Boolean = false,
     explicitOverride: Boolean? = null,
   ): Map<String, Any?>? {
+    if (item.getString("musicItemRendererDisplayPolicy") == DISPLAY_POLICY_GREY_OUT) return null
     if (requireTrackKind) {
       val kind = kindOf(item)
       if (kind == null || kind !in TRACK_KINDS) return null
@@ -297,6 +300,40 @@ object MusicSearch {
                     title = cardTitle,
                     subtitle = cardSubtitle,
                     artworkUrl = cardThumb,
+                  )
+                )
+              }
+            }
+          } else if (cardTitle != null) {
+            val subtitleParts = cardSubtitle
+              .split("•")
+              .map { it.trim() }
+              .filter { it.isNotEmpty() }
+            if (subtitleParts.firstOrNull()?.equals("song", ignoreCase = true) == true) {
+              val cardWatchId = runsWatchVideoId(titleRuns)
+                ?: watchVideoIdOfEndpoint(card["onTap"] as? JsonObject)
+                ?: watchVideoIdOfEndpoint(card["navigationEndpoint"] as? JsonObject)
+              if (cardWatchId != null) {
+                val cardArtist = subtitleParts
+                  .drop(1)
+                  .firstOrNull {
+                    parseDuration(it) == null &&
+                      !PLAY_COUNT_RE.matches(it) &&
+                      !YEAR_RE.matches(it) &&
+                      it.lowercase() !in ITEM_KINDS
+                  }
+                  ?: ""
+                val cardDuration = subtitleParts.firstNotNullOfOrNull { parseDuration(it) }
+                addTrack(
+                  mapOf(
+                    "id" to cardWatchId,
+                    "title" to cardTitle,
+                    "artist" to cardArtist,
+                    "album" to "",
+                    "durationSeconds" to cardDuration,
+                    "artworkUrl" to cardThumb,
+                    "explicit" to hasExplicitBadge(card),
+                    "source" to "youtube_music",
                   )
                 )
               }
@@ -600,14 +637,25 @@ object MusicSearch {
   private fun artistOf(item: JsonObject): String {
     val linked = columnRuns(item, 1).firstOrNull { run ->
       val endpoint = run["navigationEndpoint"] as? JsonObject
-      endpoint != null && endpoint["browseEndpoint"] != null
+      val text = run.getString("text")?.trim().orEmpty()
+      endpoint != null &&
+        endpoint["browseEndpoint"] != null &&
+        text.isNotEmpty() &&
+        parseDuration(text) == null &&
+        !PLAY_COUNT_RE.matches(text) &&
+        !YEAR_RE.matches(text)
     }
-    linked?.getString("text")?.trim()?.takeIf { it.isNotEmpty() && parseDuration(it) == null }?.let { return it }
+    linked?.getString("text")?.trim()?.let { return it }
 
     val parts = (columnText(item, 1) ?: "")
       .split("•")
       .map { it.trim() }
-      .filter { it.isNotEmpty() && parseDuration(it) == null }
+      .filter {
+        it.isNotEmpty() &&
+          parseDuration(it) == null &&
+          !PLAY_COUNT_RE.matches(it) &&
+          !YEAR_RE.matches(it)
+      }
     return parts.dropWhile { it.lowercase() in ITEM_KINDS }.firstOrNull() ?: ""
   }
 
@@ -643,13 +691,29 @@ object MusicSearch {
     return total
   }
 
+  private fun watchVideoIdOfEndpoint(endpoint: JsonObject?): String? {
+    val watch = endpoint?.get("watchEndpoint") as? JsonObject ?: return null
+    return watch.getString("videoId")?.takeIf { it.length == 11 }
+  }
+
+  private fun runsWatchVideoId(runs: List<JsonObject>): String? {
+    for (run in runs) {
+      watchVideoIdOfEndpoint(run["navigationEndpoint"] as? JsonObject)?.let { return it }
+    }
+    return null
+  }
+
   private fun videoId(item: JsonObject): String? {
     val listed = (item["playlistItemData"] as? JsonObject)?.getString("videoId")
     if (listed != null && listed.length == 11) return listed
-    val endpoint = columnRuns(item, 0).firstOrNull()?.get("navigationEndpoint") as? JsonObject
-      ?: return null
-    val watch = endpoint["watchEndpoint"] as? JsonObject ?: return null
-    return watch.getString("videoId")?.takeIf { it.length == 11 }
+    runsWatchVideoId(columnRuns(item, 0))?.let { return it }
+    val overlay = (item["overlay"] as? JsonObject)
+      ?.get("musicItemThumbnailOverlayRenderer") as? JsonObject
+    val playBtn = (overlay?.get("content") as? JsonObject)
+      ?.get("musicPlayButtonRenderer") as? JsonObject
+    watchVideoIdOfEndpoint(playBtn?.get("playNavigationEndpoint") as? JsonObject)?.let { return it }
+    watchVideoIdOfEndpoint(item["navigationEndpoint"] as? JsonObject)?.let { return it }
+    return null
   }
 
   internal fun thumbnailUrl(item: JsonObject): String? {

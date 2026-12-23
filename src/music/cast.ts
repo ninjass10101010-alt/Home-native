@@ -7,7 +7,12 @@ export type CastStateValue =
   | "connecting"
   | "connected";
 
-export interface CastTarget { id: string; name: string }
+export interface CastTarget {
+  id: string;
+  name: string;
+  isGroup?: boolean;
+  modelName?: string;
+}
 
 export interface CastResolution {
   url: string;
@@ -23,16 +28,36 @@ export function normalizeCastState(raw: string | null | undefined): CastStateVal
   return raw && (STATES as readonly string[]).includes(raw) ? (raw as CastStateValue) : "unavailable";
 }
 
-export function toTargets(devices: { deviceId: string; friendlyName: string }[]): CastTarget[] {
+export function toTargets(
+  devices: {
+    deviceId: string;
+    friendlyName: string;
+    capabilities?: readonly string[];
+    modelName?: string;
+  }[]
+): CastTarget[] {
   const seen = new Set<string>();
   const targets: CastTarget[] = [];
   for (const device of devices) {
     const name = device.friendlyName.trim();
     if (!device.deviceId || !name || seen.has(device.deviceId)) continue;
     seen.add(device.deviceId);
-    targets.push({ id: device.deviceId, name });
+    const modelName = device.modelName?.trim();
+    const isGroup = Boolean(
+      device.capabilities?.includes("MultizoneGroup") ||
+        (modelName && /group/i.test(modelName))
+    );
+    const target: CastTarget = { id: device.deviceId, name };
+    if (isGroup) target.isGroup = true;
+    if (modelName) target.modelName = modelName;
+    targets.push(target);
   }
-  return targets.sort((a, b) => a.name.localeCompare(b.name));
+  return targets.sort((a, b) => {
+    const ag = a.isGroup === true ? 0 : 1;
+    const bg = b.isGroup === true ? 0 : 1;
+    if (ag !== bg) return ag - bg;
+    return a.name.localeCompare(b.name);
+  });
 }
 
 export function castMediaInfo(track: MediaTrack, resolved: CastResolution) {
