@@ -30,7 +30,7 @@ import {
 } from "../../calendar/events-merge";
 import { publishWallStats, publishWallStatsUnknown } from "../wall-stats";
 import { DayLine } from "./DayLine";
-import { wallRowBudget, type WallSpan } from "../widgets";
+import { wallRowBudget, type WallShape, type WallSpan } from "../widgets";
 
 const GOOGLE_MEMBER = "Google";
 const GOOGLE_PILL_CONNECTED = "Google Calendar isn't connected.";
@@ -177,10 +177,11 @@ interface TodayPayload {
  * household clock (DayLine) rides above the rows, and every row paints the
  * web's per-event rail + tinted member chip.
  */
-export function TodayEventsWidget({ span = 1 }: { span?: WallSpan }) {
+export function TodayEventsWidget({ span = 1, shape }: { span?: WallSpan; shape?: WallShape }) {
   const { colors } = useTheme();
   const router = useRouter();
   const { member, hydrated } = useAuth();
+  const isWide = shape === "2x1";
   const rowBudget = wallRowBudget(span);
   /** Belt-and-braces guest gate: a signed-out wall must land on the PIN copy
    *  with ZERO doomed fetches, even if a future read-path change stops
@@ -370,6 +371,7 @@ export function TodayEventsWidget({ span = 1 }: { span?: WallSpan }) {
         <DayLine
           testID="todayEvents-dayline"
           tone={daylineTone}
+          marginBottom={hidden > 0 && (span === 1 || isWide) ? 6 : 12}
           markers={events
             .filter((e) => Number.isFinite(e.sortMinutes) && e.sortMinutes > 0 && e.sortMinutes < 1440)
             .map((e) => ({
@@ -391,36 +393,52 @@ export function TodayEventsWidget({ span = 1 }: { span?: WallSpan }) {
             <EmptyState flat icon="🌿" title="Quiet day" body="No events are scheduled for today." style={{ flex: 1 }} />
           </Pressable>
         ) : (
-          <View style={{ gap: 8 }}>
-            {visible.map((event) => {
-              const railColor = colors[railTokenFor(event)];
-              const chipLabel = event.member ? String(event.member).split(" ")[0] : null;
-              return (
-                <ListRow
-                  key={event.id}
-                  testID={`todayEvents-row-${event.id}`}
-                  accessibilityLabel={`${event.title}, ${event.time}. Open calendar`}
-                  onPress={openCalendar}
-                  style={{ minHeight: 56, paddingVertical: 8, paddingLeft: 18, paddingRight: 10, gap: 8 }}
-                  title={
-                    <Text
-                      numberOfLines={2}
+          <View style={{ gap: hidden > 0 && (span === 1 || isWide) ? 6 : 8 }}>
+            <View
+              style={
+                isWide
+                  ? { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 8 }
+                  : { gap: hidden > 0 && span === 1 ? 6 : 8 }
+              }
+            >
+              {visible.map((event) => {
+                const railColor = colors[railTokenFor(event)];
+                const chipLabel = event.member ? String(event.member).split(" ")[0] : null;
+                const compactForFooter = (hidden > 0 && span === 1) || isWide;
+                return (
+                  <View key={event.id} style={isWide ? { width: "48.8%" } : undefined}>
+                    <ListRow
+                      testID={`todayEvents-row-${event.id}`}
+                      accessibilityLabel={`${event.title}, ${event.time}. Open calendar`}
+                      onPress={openCalendar}
                       style={{
-                        color: colors["color-text-primary"],
-                        fontSize: TYPOGRAPHY.body.fontSize,
-                        lineHeight: 20,
-                        fontWeight: "600",
+                        minHeight: compactForFooter ? 48 : 56,
+                        paddingVertical: compactForFooter ? 6 : 8,
+                        paddingLeft: 18,
+                        paddingRight: 10,
+                        gap: 8,
                       }}
-                    >
-                      {event.title}
-                    </Text>
-                  }
-                  subtitle={event.time}
-                  leftRailColor={railColor}
-                  trailing={chipLabel ? <MemberChip label={chipLabel} color={railColor} /> : undefined}
-                />
-              );
-            })}
+                      title={
+                        <Text
+                          numberOfLines={compactForFooter ? 1 : 2}
+                          style={{
+                            color: colors["color-text-primary"],
+                            fontSize: TYPOGRAPHY.body.fontSize,
+                            lineHeight: 20,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {event.title}
+                        </Text>
+                      }
+                      subtitle={event.time}
+                      leftRailColor={railColor}
+                      trailing={chipLabel ? <MemberChip label={chipLabel} color={railColor} /> : undefined}
+                    />
+                  </View>
+                );
+              })}
+            </View>
             {/* Web footer parity (page.tsx:819): a link to /calendar, so the
                 overflow row opens the surface that shows the rest of the day. */}
             {hidden > 0 ? (
@@ -428,20 +446,36 @@ export function TodayEventsWidget({ span = 1 }: { span?: WallSpan }) {
                 testID="todayEvents-more-footer"
                 accessibilityRole="link"
                 accessibilityLabel={`${hidden} more events. Open calendar`}
-                hitSlop={16}
+                hitSlop={12}
                 onPress={() => router.push("/calendar")}
-                style={{ minHeight: MIN_TARGET_DP, justifyContent: "center", marginTop: 2 }}
+                style={{
+                  minHeight: MIN_TARGET_DP,
+                  justifyContent: "center",
+                  alignItems: "center",
+                  marginTop: span === 1 || isWide ? -10 : 2,
+                }}
               >
-                <Text
+                <View
                   style={{
-                    color: colors["color-text-secondary"],
-                    fontSize: TYPOGRAPHY.label.fontSize,
-                    fontWeight: "600",
-                    textAlign: "center",
+                    borderRadius: 999,
+                    paddingHorizontal: 14,
+                    paddingVertical: 4,
+                    backgroundColor: mix(daylineTone, "transparent", 12),
+                    borderWidth: 1,
+                    borderColor: mix(daylineTone, "transparent", 28),
                   }}
                 >
-                  {`+${hidden} more · See all →`}
-                </Text>
+                  <Text
+                    style={{
+                      color: colors["color-text-primary"],
+                      fontSize: TYPOGRAPHY.label.fontSize,
+                      fontWeight: "600",
+                      textAlign: "center",
+                    }}
+                  >
+                    {`+${hidden} more · See all →`}
+                  </Text>
+                </View>
               </Pressable>
             ) : null}
           </View>

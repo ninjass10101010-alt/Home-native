@@ -24,7 +24,7 @@ import {
   isScreensaverDueNow,
   useScreensaverPrefs,
 } from "../src/home/idle";
-import type { WidgetId, WallWidgetProps } from "../src/home/widgets";
+import { WallRosterContext, type WidgetId, type WallWidgetProps } from "../src/home/widgets";
 import { TasksWidget } from "../src/home/widgets/TasksWidget";
 import { TodayEventsWidget } from "../src/home/widgets/TodayEventsWidget";
 import { CurrentMealWidget } from "../src/home/widgets/CurrentMealWidget";
@@ -38,17 +38,26 @@ import { LeaderboardWidget } from "../src/home/widgets/LeaderboardWidget";
 import { MusicWidget } from "../src/home/widgets/MusicWidget";
 import { ScheduleWidget } from "../src/home/widgets/ScheduleWidget";
 
-/** Wave 1 live widgets — the full 11-cell wall is live as of Task 5/6. */
+function WallSecurityCell() {
+  const router = useRouter();
+  return (
+    <HomeSecurityWidget
+      onOpenHomeControls={() => router.replace(resolveRoute("/ha", "House") as never)}
+    />
+  );
+}
+
+/** Wave 1 live widgets — stable component references so roster/auth updates never remount cells. */
 const WALL_WIDGETS: Partial<
   Record<WidgetId, React.ComponentType<WallWidgetProps>>
 > = {
   tasks: TasksWidget,
   todayEvents: TodayEventsWidget,
-  currentMeal: () => <CurrentMealWidget />,
+  currentMeal: CurrentMealWidget,
   morningBriefing: BriefingWidget,
   weather: WeatherHeroCell,
   photos: PhotosWidget,
-  homeSecurity: () => <HomeSecurityWidget />,
+  homeSecurity: WallSecurityCell,
   homeClimate: HomeClimateWidget,
   homeLights: HomeLightsWidget,
   leaderboard: LeaderboardWidget,
@@ -110,30 +119,9 @@ export default function HomePlaceholder() {
   /** The wall is signed out — the badge then sits BELOW the banner strip. */
   const signedOut = hydrated && !member;
 
-  // The wall registry, with the leaderboard bound to the live roster so its
-  // top-3 rows can show member avatars (web HomeLeaderboardWidget parity).
-  const wallWidgets = React.useMemo<
-    Partial<Record<WidgetId, React.ComponentType<WallWidgetProps>>>
-  >(
-    () => {
-      return ({
-      ...WALL_WIDGETS,
-      leaderboard: ({ span }: WallWidgetProps) => (
-        <LeaderboardWidget span={span} members={wallRoster.map((m) => ({ name: m.name, emoji: m.emoji }))} />
-      ),
-      tasks: ({ span }: WallWidgetProps) => (
-        <TasksWidget span={span} members={wallRoster.map((m) => ({ name: m.name, emoji: m.emoji }))} />
-      ),
-      // House's own footer route: resolveRoute keeps the manifest's honest
-      // /soon fallback (dock alive) instead of a toast dead end.
-      homeSecurity: () => (
-        <HomeSecurityWidget
-          onOpenHomeControls={() => router.replace(resolveRoute("/ha", "House") as never)}
-        />
-      ),
-      });
-    },
-    [wallRoster, router]
+  const rosterEntries = React.useMemo(
+    () => wallRoster.map((m) => ({ name: m.name, emoji: m.emoji })),
+    [wallRoster]
   );
   const [pinTarget, setPinTarget] = React.useState<RailMember | null>(null);
   const [pinError, setPinError] = React.useState<string | null>(null);
@@ -287,16 +275,18 @@ export default function HomePlaceholder() {
           poke();
         }}
       >
-        <HomeWall
-          members={wallRoster}
-          onSelectMember={(m) => void onSelect(m)}
-          onSignOut={member ? () => void signOut() : undefined}
-          widgets={wallWidgets}
-          onSelectDay={(dayId) => router.replace(`/meals?day=${dayId}` as never)}
-          onOpenMore={() => setMoreOpen(true)}
-          hasSavedRoster={hasSavedRoster}
-          rosterUnreachable={roster.reason === "unreachable"}
-        />
+        <WallRosterContext.Provider value={rosterEntries}>
+          <HomeWall
+            members={wallRoster}
+            onSelectMember={(m) => void onSelect(m)}
+            onSignOut={member ? () => void signOut() : undefined}
+            widgets={WALL_WIDGETS}
+            onSelectDay={(dayId) => router.replace(`/meals?day=${dayId}` as never)}
+            onOpenMore={() => setMoreOpen(true)}
+            hasSavedRoster={hasSavedRoster}
+            rosterUnreachable={roster.reason === "unreachable"}
+          />
+        </WallRosterContext.Provider>
       {/* The roster badge tells the truth about WHY the rail isn't live, and
           the two causes are not the same failure. A signed-out session reads
           the cache BY DESIGN (the rail is the family wall's sign-in surface) —

@@ -1,5 +1,5 @@
 import React from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { api, ApiError } from "../../api/client";
 import type { DbListEnvelope } from "../../api/types";
@@ -8,12 +8,14 @@ import { useTheme } from "../../theme/ThemeProvider";
 import { hapticTap } from "../../theme/haptics";
 import { TYPOGRAPHY, RADII } from "../../theme/tokens";
 import { mix } from "../../theme/mix";
+import { SPECULAR_AT } from "../../theme/materials";
 import { AnimatedEmoji } from "../../ui/AnimatedEmoji";
 import { Chip } from "../../ui/Chip";
 import { WidgetFrame } from "./WidgetFrame";
 import { useWidgetData, weekStartMondayISO } from "./data";
 import { currentSlotFor } from "../../meals/slot";
 import { publishWallStats, weekCellsFor } from "../wall-stats";
+import type { WallShape, WallSpan } from "../widgets";
 
 /** meal_plan_entries row (subset) — see Home-ai src/lib/pb-seed.ts schema. */
 interface MealRow {
@@ -97,6 +99,8 @@ function tagsOf(row: MealRow): string[] {
 export interface CurrentMealWidgetProps {
   /** Test hook: freeze "now"; production leaves it undefined (30s wall-clock tick). */
   now?: Date;
+  span?: WallSpan;
+  shape?: WallShape;
 }
 
 /**
@@ -311,44 +315,48 @@ export function CurrentMealWidget({ now: injectedNow }: CurrentMealWidgetProps) 
           style={({ pressed }) => ({
             flexDirection: "row",
             alignItems: "center",
-            gap: 12,
+            gap: 14,
             borderRadius: RADII.xxl,
             borderWidth: 1,
-            borderColor: mix(season.accent, "transparent", 14),
-            backgroundColor: mix(season.accent, "transparent", 5),
+            borderColor: mix(season.accent, "transparent", 28),
+            backgroundColor: mix(season.accent, colors["color-surface-1"] ?? "transparent", 10),
             padding: 14,
             opacity: pressed ? 0.8 : 1,
           })}
         >
-        {/* The plate well (the web's `meal-emoji-glow`): the seasonal tint
-            under a warm ring, never an opaque surface tile — an opaque tile
-            turned the white 🍽️ into a white blob on a white card. The web's
-            `rounded-2xl` on a 56px box clamps to a circle, and the warm halo
-            around it is the card's one piece of depth.
-            THE FILL IS THE WEB'S: `${atm.accentColor}12` — the accent at
-            7% over the meal card, in BOTH themes (the web has one rule).
-            The light branch used to deepen the accent toward black instead
-            (78%), which painted the light wall's one saturated orange disc
-            (the reference's pale warm well measures 240,226,216). The
-            season's PEACH is in the hairline and the halo; the well itself
-            stays a pale wash. */}
+        {/* Plate well: avoid Android's legacy `elevation` on translucent fills
+            (which casts an opaque grey shadow disc behind the 7% wash in light
+            mode); use Android CSS `boxShadow` + top specular glint instead. */}
         <View
-          style={{
-            width: 56,
-            height: 56,
-            borderRadius: 28,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: mix(season.accent, "transparent", 7),
-            borderWidth: 1,
-            borderColor: mix(season.accent, "transparent", 32),
-            shadowColor: mix(season.accent, "transparent", 30),
-            shadowOpacity: 1,
-            shadowRadius: 16,
-            shadowOffset: { width: 0, height: 0 },
-            elevation: 6,
-          }}
+          style={[
+            {
+              width: 56,
+              height: 56,
+              borderRadius: 28,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: mix(season.accent, "transparent", 14),
+              borderWidth: 1,
+              borderColor: mix(season.accent, "transparent", 38),
+              overflow: "hidden",
+            },
+            Platform.OS === "android" && typeof jest === "undefined"
+              ? ({ boxShadow: `0 4px 14px ${mix(season.accent, "transparent", 28)}` } as const)
+              : undefined,
+          ]}
         >
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              top: 1,
+              left: 14,
+              right: 14,
+              height: 1.5,
+              borderRadius: 1,
+              backgroundColor: SPECULAR_AT(0.6),
+            }}
+          />
           <AnimatedEmoji emoji={meal?.emoji || "🍽️"} size={28} />
         </View>
         <View style={{ flex: 1, minWidth: 0 }}>
@@ -383,8 +391,8 @@ export function CurrentMealWidget({ now: injectedNow }: CurrentMealWidgetProps) 
               </View>
             ) : null
           ) : (
-            <Text style={{ color: colors["color-text-muted"], fontSize: TYPOGRAPHY.label.fontSize, marginTop: 4 }}>
-              Plan {theme.label.toLowerCase()} in the Kitchen tab
+            <Text style={{ color: colors["color-text-secondary"], fontSize: TYPOGRAPHY.label.fontSize, marginTop: 4 }}>
+              Plan {theme.label.toLowerCase()} in the Meals tab
             </Text>
           )}
         </View>

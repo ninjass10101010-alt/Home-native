@@ -50,6 +50,14 @@ export interface WallWidgetProps {
   shape?: WallShape;
 }
 
+export interface WallRosterEntry {
+  name: string;
+  emoji: string;
+}
+
+/** Shared live roster context so wall widgets resolve photo/emoji avatars without remounting on roster refresh. */
+export const WallRosterContext = React.createContext<readonly WallRosterEntry[]>([]);
+
 /** Port of Home-ai src/lib/layout-config.ts ALL_WIDGETS (verbatim). */
 export const ALL_WIDGETS: WidgetDef[] = [
   { id: "morningBriefing", label: "Morning Briefing", emoji: "🌅", description: "Today's events, tasks, meals, and what Consuela noticed" },

@@ -10,13 +10,14 @@ import { hapticTap } from "../../theme/haptics";
 import { TYPOGRAPHY } from "../../theme/tokens";
 import { mix } from "../../theme/mix";
 import { useSync, type WeekData } from "../../state/SyncManager";
+import { rosterMemberFor } from "../../tasks/board";
 import { displayEmoji } from "../../tasks/claim";
 import { isPhotoUri } from "../../ui/MemberRail";
 import { classifyFailure, weekStartMondayISO, type ReadFailure } from "./data";
 import { WidgetFrame } from "./WidgetFrame";
 import { AnimatedEmoji } from "../../ui/AnimatedEmoji";
 import { EmptyState } from "../../ui/EmptyState";
-import type { WallSpan } from "../widgets";
+import { WallRosterContext, type WallShape, type WallSpan } from "../widgets";
 
 const EMPTY_LEADERBOARD = "Be the first!";
 const EMPTY_PRIZES = "New week — prizes up for grabs 🥇🥈🥉";
@@ -74,14 +75,17 @@ export function daysUntilReset(now: Date = new Date()): number {
 export function LeaderboardWidget({
   members = [],
   span = 1,
+  shape,
 }: {
   members?: LeaderboardMember[];
   span?: WallSpan;
+  shape?: WallShape;
 }) {
   const { colors, accentColor } = useTheme();
   const router = useRouter();
   const { role, hydrated } = useAuth();
   const { snapshot, stale: syncStale, syncError, refreshNow, onPulse } = useSync();
+  const isWide = shape === "2x1";
 
   const isGuest = hydrated && role === null;
   const snapshotWeek = snapshot?.weekData as WeekData | undefined;
@@ -143,31 +147,30 @@ export function LeaderboardWidget({
 
   const weekData = snapshotWeek ?? (isGuest ? guestWeek.data ?? undefined : undefined);
   const ranked = rankWeek(weekData);
-  const visibleLimit = span === 2 ? 5 : VISIBLE_RANKS;
+  const visibleLimit = isWide ? 4 : span === 2 ? 5 : VISIBLE_RANKS;
 
-  const [rosterMembers, setRosterMembers] = React.useState<LeaderboardMember[]>(members);
+  const contextRoster = React.useContext(WallRosterContext);
+  const [cachedRoster, setCachedRoster] = React.useState<LeaderboardMember[]>([]);
   React.useEffect(() => {
-    if (members.length > 0) {
-      setRosterMembers(members);
-      return;
-    }
+    if (members.length > 0 || contextRoster.length > 0) return;
     let alive = true;
     void readCachedMembers().then((cached) => {
       if (!alive) return;
       if (cached.length > 0) {
-        setRosterMembers(cached.map((c) => ({ name: c.name, emoji: c.emoji })));
+        setCachedRoster(cached.map((c) => ({ name: c.name, emoji: c.emoji })));
       }
     });
     return () => {
       alive = false;
     };
-  }, [members]);
+  }, [members.length, contextRoster.length]);
 
-  // Roster row by first name (the rail's matching convention)
-  const memberFor = (fullName: string): LeaderboardMember | undefined => {
-    const first = fullName.split(" ")[0].toLowerCase();
-    return rosterMembers.find((m) => m.name.split(" ")[0].toLowerCase() === first);
-  };
+  const rosterMembers: readonly LeaderboardMember[] =
+    members.length > 0 ? members : contextRoster.length > 0 ? contextRoster : cachedRoster;
+
+  // Roster-first resolution (AGENTS.md contract: handles legacy full names + photo URIs)
+  const memberFor = (fullName: string): LeaderboardMember | undefined =>
+    rosterMemberFor(rosterMembers, fullName);
 
   const hasData = isGuest
     ? (snapshotWeek ? true : guestWeek.data !== null)
@@ -248,60 +251,98 @@ export function LeaderboardWidget({
             // The reference's empty week: crown + the prizes line, NO countdown.
             <RaceState title={EMPTY_LEADERBOARD} />
           ) : (
-            <View style={{ gap: 8, alignSelf: "stretch" }}>
-              {ranked.slice(0, visibleLimit).map((r) => {
-                const m = memberFor(r.name);
-                const photo = m?.emoji ? isPhotoUri(m.emoji) : false;
-                const podiumTone =
-                  r.rank === 0
-                    ? colors["color-accent-amber"] ?? accentColor
-                    : r.rank === 1
-                      ? colors["color-accent-cyan"] ?? accentColor
-                      : colors["color-accent-rose"] ?? accentColor;
-                return (
-                  <View key={r.name} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <View style={{ flex: 1, justifyContent: "space-between", alignSelf: "stretch" }}>
+              <View
+                style={
+                  isWide
+                    ? { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 8 }
+                    : { gap: 8 }
+                }
+              >
+                {ranked.slice(0, visibleLimit).map((r) => {
+                  const topPoints = Math.max(1, ranked[0]?.points ?? 1);
+                  const pct = Math.max(14, Math.min(100, Math.round((r.points / topPoints) * 100)));
+                  const m = memberFor(r.name);
+                  const photo = m?.emoji ? isPhotoUri(m.emoji) : false;
+                  const podiumTone =
+                    r.rank === 0
+                      ? colors["color-accent-amber"] ?? accentColor
+                      : r.rank === 1
+                        ? colors["color-accent-cyan"] ?? accentColor
+                        : colors["color-accent-rose"] ?? accentColor;
+                  return (
                     <View
-                      style={{
-                        width: 36,
-                        height: 36,
-                        borderRadius: 18,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor: mix(podiumTone, colors["color-surface-2"] ?? "", 22),
-                        borderWidth: 1,
-                        borderColor: mix(podiumTone, "transparent", 45),
-                        overflow: "hidden",
-                      }}
+                      key={r.name}
+                      style={[
+                        { flexDirection: "row", alignItems: "center", gap: 10 },
+                        isWide ? { width: "48.5%" } : null,
+                      ]}
                     >
-                      {photo && m ? (
-                        <Image source={{ uri: m.emoji }} style={{ width: 32, height: 32, borderRadius: 16 }} />
-                      ) : (
-                        <AnimatedEmoji emoji={displayEmoji(m?.emoji)} size={18} />
-                      )}
+                      <View
+                        style={{
+                          width: 36,
+                          height: 36,
+                          borderRadius: 18,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          backgroundColor: mix(podiumTone, colors["color-surface-2"] ?? "", 22),
+                          borderWidth: 1,
+                          borderColor: mix(podiumTone, "transparent", 45),
+                          overflow: "hidden",
+                        }}
+                      >
+                        {photo && m ? (
+                          <Image source={{ uri: m.emoji }} style={{ width: 32, height: 32, borderRadius: 16 }} />
+                        ) : (
+                          <AnimatedEmoji emoji={displayEmoji(m?.emoji)} size={18} />
+                        )}
+                      </View>
+                      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <Text
+                            numberOfLines={1}
+                            style={{ flex: 1, color: colors["color-text-primary"], fontSize: TYPOGRAPHY.body.fontSize, fontWeight: "600" }}
+                          >
+                            {medal(r.rank)} {r.name.split(" ")[0]}
+                          </Text>
+                          <View
+                            style={{
+                              borderRadius: 999,
+                              paddingHorizontal: 9,
+                              paddingVertical: 2,
+                              backgroundColor: mix(podiumTone, "transparent", 18),
+                              borderWidth: 1,
+                              borderColor: mix(podiumTone, "transparent", 36),
+                            }}
+                          >
+                            <Text style={{ color: colors["color-text-primary"], fontSize: TYPOGRAPHY.label.fontSize, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
+                              {r.points} pts
+                            </Text>
+                          </View>
+                        </View>
+                        <View
+                          pointerEvents="none"
+                          style={{
+                            height: 4,
+                            borderRadius: 2,
+                            backgroundColor: mix(podiumTone, "transparent", 14),
+                            overflow: "hidden",
+                          }}
+                        >
+                          <View
+                            style={{
+                              height: "100%",
+                              width: `${pct}%`,
+                              borderRadius: 2,
+                              backgroundColor: podiumTone,
+                            }}
+                          />
+                        </View>
+                      </View>
                     </View>
-                    <Text
-                      numberOfLines={1}
-                      style={{ flex: 1, color: colors["color-text-primary"], fontSize: TYPOGRAPHY.body.fontSize, fontWeight: "600" }}
-                    >
-                      {medal(r.rank)} {r.name.split(" ")[0]}
-                    </Text>
-                    <View
-                      style={{
-                        borderRadius: 999,
-                        paddingHorizontal: 9,
-                        paddingVertical: 2,
-                        backgroundColor: mix(podiumTone, "transparent", 18),
-                        borderWidth: 1,
-                        borderColor: mix(podiumTone, "transparent", 36),
-                      }}
-                    >
-                      <Text style={{ color: colors["color-text-primary"], fontSize: TYPOGRAPHY.label.fontSize, fontWeight: "700" }}>
-                        {r.points} pts
-                      </Text>
-                    </View>
-                  </View>
-                );
-              })}
+                  );
+                })}
+              </View>
               <Text
                 style={{
                   color: colors["color-text-secondary"],
@@ -336,26 +377,50 @@ function medal(rank: number): string {
  * block in the body instead left the tile reading as a void.
  */
 function RaceState({ title }: { title: string }) {
-  const { colors } = useTheme();
+  const { colors, accentColor } = useTheme();
+  const amber = colors["color-accent-amber"] ?? accentColor;
   return (
-    <View style={{ flex: 1, alignItems: "stretch" }}>
-      <EmptyState
-        flat
-        icon={<AnimatedEmoji emoji="👑" size={30} />}
-        title={title}
-        style={{ justifyContent: "flex-start", paddingTop: 8 }}
-      />
-      <Text
+    <View style={{ flex: 1, alignItems: "stretch", justifyContent: "space-between", paddingBottom: 4 }}>
+      <View>
+        <EmptyState
+          flat
+          icon={<AnimatedEmoji emoji="👑" size={30} />}
+          title={title}
+          style={{ justifyContent: "flex-start", paddingTop: 4 }}
+        />
+        <Text
+          style={{
+            color: colors["color-text-secondary"],
+            fontSize: TYPOGRAPHY.label.fontSize,
+            lineHeight: TYPOGRAPHY.label.lineHeight,
+            textAlign: "center",
+            marginTop: 8,
+          }}
+        >
+          {EMPTY_PRIZES}
+        </Text>
+      </View>
+      <View
         style={{
-          color: colors["color-text-secondary"],
-          fontSize: TYPOGRAPHY.label.fontSize,
-          lineHeight: TYPOGRAPHY.label.lineHeight,
-          textAlign: "center",
-          marginTop: 12,
+          alignSelf: "center",
+          borderRadius: 999,
+          paddingHorizontal: 14,
+          paddingVertical: 5,
+          backgroundColor: mix(amber, "transparent", 14),
+          borderWidth: 1,
+          borderColor: mix(amber, "transparent", 32),
         }}
       >
-        {EMPTY_PRIZES}
-      </Text>
+        <Text
+          style={{
+            color: colors["color-text-primary"],
+            fontSize: TYPOGRAPHY.label.fontSize,
+            fontWeight: "600",
+          }}
+        >
+          Complete a task to score →
+        </Text>
+      </View>
     </View>
   );
 }

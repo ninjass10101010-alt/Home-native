@@ -1,15 +1,14 @@
 import React from "react";
 import { Image, Pressable, Text, View } from "react-native";
 import { useRouter } from "expo-router";
-import { useAuth } from "../../state/AuthProvider";
 import { useTheme } from "../../theme/ThemeProvider";
-import { ACCENTS, TYPOGRAPHY } from "../../theme/tokens";
+import { ACCENTS, RADII, TYPOGRAPHY } from "../../theme/tokens";
 import { mix } from "../../theme/mix";
 import { musicTokensFor } from "../../theme/music-tokens";
 import { HomeWidgetIcon } from "../../ui/HomeWidgetIcon";
 import { WidgetFrame } from "./WidgetFrame";
 import type { WallShape, WallSpan } from "../widgets";
-import { usePlaybackCore } from "../../music/playback";
+import { usePlaybackCore, usePlaybackPosition } from "../../music/playback";
 import { useCast } from "../../music/CastProvider";
 import { isContentHidden } from "../../music/explicit";
 
@@ -17,14 +16,58 @@ const COMPACT_ART = 64;
 const WIDE_ART = 92;
 const MUSIC_GLYPH = "♫";
 
+function MusicWidgetProgressBar({
+  casting,
+  castPosition,
+  castDuration,
+  localDuration,
+  tone,
+  trackBg,
+}: {
+  casting: boolean;
+  castPosition: number;
+  castDuration: number | null;
+  localDuration: number;
+  tone: string;
+  trackBg: string;
+}) {
+  const localPos = usePlaybackPosition();
+  const pos = casting ? castPosition : localPos;
+  const dur = casting ? (castDuration ?? localDuration) : localDuration;
+  if (!dur || !Number.isFinite(dur) || dur <= 0) return null;
+  const pct = Math.max(0, Math.min(100, Math.round((Math.max(0, pos) / dur) * 100)));
+  return (
+    <View
+      testID="music-widget-progress"
+      pointerEvents="none"
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      style={{
+        height: 4,
+        borderRadius: 2,
+        backgroundColor: trackBg,
+        overflow: "hidden",
+        marginTop: 4,
+      }}
+    >
+      <View
+        style={{
+          height: "100%",
+          width: `${pct}%`,
+          borderRadius: 2,
+          backgroundColor: tone,
+        }}
+      />
+    </View>
+  );
+}
+
 export function MusicWidget({ shape }: { span?: WallSpan; shape?: WallShape } = {}) {
   const { colors, theme, boost, accentColor } = useTheme();
   const tokens = React.useMemo(() => musicTokensFor(theme, boost), [theme, boost]);
   const router = useRouter();
-  const { member, hydrated } = useAuth();
-  const { current, playing, toggle, next, policy } = usePlaybackCore();
+  const { current, playing, duration, toggle, next, previous, policy } = usePlaybackCore();
   const cast = useCast();
-  const guest = hydrated && !member;
   const isWide = shape === "2x1";
   const open = () => router.replace("/music" as never);
   const violetTone = ACCENTS[theme]?.violet ?? accentColor;
@@ -32,11 +75,11 @@ export function MusicWidget({ shape }: { span?: WallSpan; shape?: WallShape } = 
 
   const hidden = !!current && isContentHidden(current, policy);
   const showTrack = !!current && !hidden;
-  const casting = cast.casting;
+  const casting = cast.casting && showTrack;
   const transportPlaying = casting ? cast.playing : playing;
   const artEdge = isWide ? WIDE_ART : COMPACT_ART;
 
-  const headerRightLink = !guest ? (
+  const headerRightLink = (
     <Pressable
       testID="music-widget-open-link"
       accessibilityRole="button"
@@ -49,7 +92,7 @@ export function MusicWidget({ shape }: { span?: WallSpan; shape?: WallShape } = 
         Open →
       </Text>
     </Pressable>
-  ) : null;
+  );
 
   return (
     <WidgetFrame
@@ -60,113 +103,14 @@ export function MusicWidget({ shape }: { span?: WallSpan; shape?: WallShape } = 
       headerRight={headerRightLink}
       onHeaderPress={open}
       headerPressLabel="Open music"
-      showHeaderChevron={guest}
+      showHeaderChevron={false}
       status="ready"
       failure={null}
       hasData
       stale={false}
       onRetry={open}
     >
-      {guest ? (
-        isWide ? (
-          <Pressable
-            testID="music-widget-signin"
-            accessibilityRole="button"
-            accessibilityLabel="Sign in from the member rail to play music"
-            onPress={open}
-            style={{
-              flex: 1,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 16,
-              paddingHorizontal: 8,
-            }}
-          >
-            <View
-              style={{
-                width: 56,
-                height: 56,
-                borderRadius: 28,
-                backgroundColor: mix(violetTone, "transparent", 14),
-                borderWidth: 1,
-                borderColor: mix(violetTone, "transparent", 32),
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Text style={{ fontSize: 26, lineHeight: 30 }}>🔒</Text>
-            </View>
-            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <Text
-                style={{
-                  color: colors["color-text-primary"],
-                  fontSize: TYPOGRAPHY.title.fontSize,
-                  fontWeight: "700",
-                }}
-              >
-                Sign in to listen
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: colors["color-text-secondary"],
-                  fontSize: TYPOGRAPHY.label.fontSize,
-                  lineHeight: TYPOGRAPHY.label.lineHeight,
-                }}
-              >
-                Sign in from the member rail to play music.
-              </Text>
-            </View>
-            <View
-              style={{
-                minHeight: 48,
-                paddingHorizontal: 18,
-                borderRadius: 999,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: mix(violetTone, "transparent", 14),
-                borderWidth: 1,
-                borderColor: mix(violetTone, "transparent", 34),
-              }}
-            >
-              <Text style={{ color: violetInk, fontSize: TYPOGRAPHY.label.fontSize, fontWeight: "700" }}>
-                Open Music →
-              </Text>
-            </View>
-          </Pressable>
-        ) : (
-          <Pressable
-            testID="music-widget-signin"
-            accessibilityRole="button"
-            accessibilityLabel="Sign in from the member rail to play music"
-            onPress={open}
-            style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 6 }}
-          >
-            <Text style={{ fontSize: 30, lineHeight: 36 }}>🔒</Text>
-            <Text
-              style={{
-                color: colors["color-text-primary"],
-                fontSize: TYPOGRAPHY.title.fontSize,
-                fontWeight: "700",
-                textAlign: "center",
-              }}
-            >
-              Sign in to listen
-            </Text>
-            <Text
-              style={{
-                color: colors["color-text-secondary"],
-                fontSize: TYPOGRAPHY.label.fontSize,
-                lineHeight: TYPOGRAPHY.label.lineHeight,
-                textAlign: "center",
-              }}
-            >
-              Sign in from the member rail to play music.
-            </Text>
-          </Pressable>
-        )
-      ) : isWide ? (
+      {isWide ? (
         <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 16 }}>
           <Pressable
             testID="music-widget-open"
@@ -200,24 +144,36 @@ export function MusicWidget({ shape }: { span?: WallSpan; shape?: WallShape } = 
                 <HomeWidgetIcon variant="music" size={56} />
               )}
             </View>
-            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: violetInk,
-                  fontSize: TYPOGRAPHY.label.fontSize,
-                  fontWeight: "700",
-                }}
-              >
-                {casting
-                  ? `Casting · ${cast.target?.name ?? "Speaker"}`
-                  : showTrack
-                    ? "Now playing"
-                    : "Ready to play"}
-              </Text>
+            <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                {casting ? (
+                  <View
+                    style={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: 4,
+                      backgroundColor: violetTone,
+                    }}
+                  />
+                ) : null}
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: violetInk,
+                    fontSize: TYPOGRAPHY.label.fontSize,
+                    fontWeight: "700",
+                  }}
+                >
+                  {casting
+                    ? `Casting · ${cast.target?.name ?? "Speaker"}`
+                    : showTrack
+                      ? "Now playing"
+                      : "Ready to play"}
+                </Text>
+              </View>
               <Text
                 testID="music-widget-title"
-                numberOfLines={2}
+                numberOfLines={showTrack ? 1 : 2}
                 style={{ color: tokens.label, fontSize: 18, lineHeight: 22, fontWeight: "700" }}
               >
                 {showTrack ? current?.title : "Nothing playing"}
@@ -229,25 +185,83 @@ export function MusicWidget({ shape }: { span?: WallSpan; shape?: WallShape } = 
               >
                 {showTrack ? current?.artist : "Search YouTube Music from the player"}
               </Text>
+              {showTrack ? (
+                <MusicWidgetProgressBar
+                  casting={casting}
+                  castPosition={cast.position}
+                  castDuration={cast.duration}
+                  localDuration={duration ?? current?.durationSeconds ?? 0}
+                  tone={violetTone}
+                  trackBg={mix(tokens.label, "transparent", 12)}
+                />
+              ) : null}
             </View>
           </Pressable>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexShrink: 0 }}>
+            {!showTrack ? (
+              <Pressable
+                testID="music-widget-browse-cta"
+                accessibilityRole="button"
+                accessibilityLabel="Browse music"
+                onPress={open}
+                hitSlop={8}
+                style={({ pressed }) => ({
+                  minHeight: 48,
+                  paddingHorizontal: 16,
+                  borderRadius: RADII.full,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: mix(violetTone, "transparent", pressed ? 24 : 14),
+                  borderWidth: 1,
+                  borderColor: mix(violetTone, "transparent", 36),
+                })}
+              >
+                <Text style={{ color: violetInk, fontSize: TYPOGRAPHY.label.fontSize, fontWeight: "700" }}>
+                  Browse →
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              testID="music-widget-prev"
+              accessibilityRole="button"
+              accessibilityLabel="Previous track"
+              accessibilityState={{ disabled: !showTrack }}
+              disabled={!showTrack}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 4 }}
+              onPress={(event) => {
+                event?.stopPropagation?.();
+                if (casting) void cast.previous();
+                else void previous?.();
+              }}
+              style={{
+                width: 48,
+                height: 48,
+                borderRadius: 24,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: mix(tokens.label, "transparent", showTrack ? 8 : 4),
+                borderWidth: 1,
+                borderColor: showTrack ? tokens.panelRim : mix(tokens.panelRim, "transparent", 40),
+              }}
+            >
+              <Text style={{ fontSize: 15, color: showTrack ? tokens.label : tokens.label3 }}>◀◀</Text>
+            </Pressable>
             <Pressable
               testID="music-widget-play"
               accessibilityRole="button"
               accessibilityLabel={transportPlaying ? "Pause" : "Play"}
               accessibilityState={{ disabled: !showTrack }}
               disabled={!showTrack}
-              hitSlop={6}
+              hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
               onPress={(event) => {
                 event?.stopPropagation?.();
                 if (casting) void (cast.playing ? cast.pause() : cast.play());
                 else toggle();
               }}
               style={{
-                width: 56,
-                height: 56,
-                borderRadius: 28,
+                width: 58,
+                height: 58,
+                borderRadius: 29,
                 alignItems: "center",
                 justifyContent: "center",
                 backgroundColor: showTrack
@@ -269,16 +283,16 @@ export function MusicWidget({ shape }: { span?: WallSpan; shape?: WallShape } = 
               accessibilityLabel="Next track"
               accessibilityState={{ disabled: !showTrack }}
               disabled={!showTrack}
-              hitSlop={8}
+              hitSlop={{ top: 8, bottom: 8, left: 4, right: 8 }}
               onPress={(event) => {
                 event?.stopPropagation?.();
                 if (casting) void cast.advance(false);
                 else void next();
               }}
               style={{
-                width: 52,
-                height: 52,
-                borderRadius: 26,
+                width: 48,
+                height: 48,
+                borderRadius: 24,
                 alignItems: "center",
                 justifyContent: "center",
                 backgroundColor: mix(tokens.label, "transparent", showTrack ? 8 : 4),
@@ -286,7 +300,7 @@ export function MusicWidget({ shape }: { span?: WallSpan; shape?: WallShape } = 
                 borderColor: showTrack ? tokens.panelRim : mix(tokens.panelRim, "transparent", 40),
               }}
             >
-              <Text style={{ fontSize: 16, color: showTrack ? tokens.label : tokens.label3 }}>▶▶</Text>
+              <Text style={{ fontSize: 15, color: showTrack ? tokens.label : tokens.label3 }}>▶▶</Text>
             </Pressable>
           </View>
         </View>

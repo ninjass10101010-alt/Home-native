@@ -297,20 +297,20 @@ export function PhotosWidget() {
                 hapticTap();
                 setIndex((i) => i + 1);
               }}
-              hitSlop={10}
+              hitSlop={{ top: 9, bottom: 9, left: 13, right: 5 }}
               style={({ pressed }) => [
                 {
                   position: "absolute",
                   top: 12,
-                  right: 64,
-                  width: 44,
-                  height: 44,
-                  borderRadius: 22,
+                  right: 68,
+                  width: 46,
+                  height: 46,
+                  borderRadius: 23,
                   alignItems: "center",
                   justifyContent: "center",
-                  backgroundColor: mix(colors["color-monster-ink-blue"], "transparent", pressed ? 52 : 36),
+                  backgroundColor: mix(colors["color-monster-ink-blue"], "transparent", pressed ? 56 : 40),
                   borderWidth: 1,
-                  borderColor: SPECULAR_AT(0.44),
+                  borderColor: SPECULAR_AT(0.48),
                   overflow: "hidden",
                 },
                 controlShadow,
@@ -348,20 +348,20 @@ export function PhotosWidget() {
                 hapticTap();
                 setPausedByChoice((was) => !(was ?? reduceMotion));
               }}
-              hitSlop={12}
+              hitSlop={{ top: 9, bottom: 9, left: 5, right: 13 }}
               style={({ pressed }) => [
                 {
                   position: "absolute",
                   top: 12,
                   right: 12,
-                  width: 44,
-                  height: 44,
-                  borderRadius: 22,
+                  width: 46,
+                  height: 46,
+                  borderRadius: 23,
                   alignItems: "center",
                   justifyContent: "center",
-                  backgroundColor: mix(colors["color-monster-ink-blue"], "transparent", pressed ? 52 : 36),
+                  backgroundColor: mix(colors["color-monster-ink-blue"], "transparent", pressed ? 56 : 40),
                   borderWidth: 1,
-                  borderColor: SPECULAR_AT(0.44),
+                  borderColor: SPECULAR_AT(0.48),
                   overflow: "hidden",
                 },
                 controlShadow,

@@ -534,9 +534,9 @@ export function WeatherPoster({ size, data, span = 1 }: WeatherPosterProps) {
           </>
         ) : (
           /* Wall card: Not Boring Monsters signature vertical stack + 5-day strip! */
-          <View style={{ flex: 1, justifyContent: "space-between" }}>
-            {/* Creature + Big Digits + Condition */}
-            <View style={{ alignItems: "center", justifyContent: "center", marginTop: 4 }}>
+          <View style={{ flex: 1, justifyContent: "space-between", gap: spacious ? 12 : 6 }}>
+            {/* Creature + Big Digits + Condition + H/L/Feels + Outlook */}
+            <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
               <AmbientBob>
                 <ConditionIcon code={code} size={iconSize} />
               </AmbientBob>
@@ -557,6 +557,20 @@ export function WeatherPoster({ size, data, span = 1 }: WeatherPosterProps) {
               >
                 {data.condition}
               </Text>
+              {hlLine ? (
+                <Text
+                  testID="wx-hl-feels"
+                  style={{
+                    color: soft,
+                    textAlign: "center",
+                    marginTop: 2,
+                    fontWeight: "600",
+                    ...type.meta,
+                  }}
+                >
+                  {hlLine}{feels}
+                </Text>
+              ) : null}
               {data.outlook ? (
                 <Text
                   testID="wx-outlook"
@@ -572,57 +586,78 @@ export function WeatherPoster({ size, data, span = 1 }: WeatherPosterProps) {
               ) : null}
             </View>
 
-            {/* 5-Day Forecast Row in a frosted glass tray directly on the card */}
-            {data.days && data.days.length > 0 ? (
-              <View
-                testID="wx-forecast-tray"
-                style={{
-                  flexDirection: "row",
-                  justifyContent: "space-between",
-                  alignItems: "flex-end",
-                  width: "100%",
-                  borderRadius: RADII.lg,
-                  paddingHorizontal: 8,
-                  paddingVertical: 8,
-                  backgroundColor: darkField ? SPECULAR_AT(0.1) : SPECULAR_AT(0.26),
-                  borderWidth: 1,
-                  borderColor: darkField ? SPECULAR_AT(0.2) : SPECULAR_AT(0.48),
-                }}
-              >
-                {data.days.slice(0, 5).map((d) => (
-                  <View key={d.key} style={{ alignItems: "center", flex: 1, gap: 3 }}>
-                    <Text
-                      style={{
-                        fontFamily: "Oswald",
-                        fontSize: 14,
-                        letterSpacing: 1,
-                        color: washInk,
-                        opacity: 0.82,
-                        textTransform: "uppercase",
-                      }}
-                    >
-                      {d.label.slice(0, 3)}
-                    </Text>
-                    <ConditionIcon code={conditionCode(d.code ?? undefined, true)} size={18} />
-                    <Text
-                      style={{
-                        fontFamily: "Oswald",
-                        fontSize: 14,
-                        fontWeight: "700",
-                        color: washInk,
-                      }}
-                    >
-                      {d.highF != null ? `${d.highF}°` : "—"}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-            ) : null}
+            {/* Bottom-anchored 5-Day Forecast Tray + Updated Timestamp */}
+            <View style={{ gap: spacious ? 10 : 6 }}>
+              {data.days && data.days.length > 0 ? (
+                <View
+                  testID="wx-forecast-tray"
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    width: "100%",
+                    borderRadius: RADII.lg,
+                    paddingHorizontal: spacious ? 10 : 8,
+                    paddingVertical: spacious ? 11 : 8,
+                    backgroundColor: darkField ? SPECULAR_AT(0.12) : SPECULAR_AT(0.28),
+                    borderWidth: 1,
+                    borderColor: darkField ? SPECULAR_AT(0.22) : SPECULAR_AT(0.52),
+                  }}
+                >
+                  {data.days.slice(0, 5).map((d) => (
+                    <View key={d.key} style={{ alignItems: "center", flex: 1, gap: spacious ? 4 : 3 }}>
+                      <Text
+                        style={{
+                          fontFamily: "Oswald",
+                          fontSize: 14,
+                          letterSpacing: 1,
+                          color: washInk,
+                          opacity: 0.86,
+                          textTransform: "uppercase",
+                        }}
+                      >
+                        {d.label.slice(0, 3)}
+                      </Text>
+                      <ConditionIcon
+                        code={conditionCode(d.code ?? undefined, true)}
+                        size={spacious ? 24 : 18}
+                      />
+                      <Text
+                        style={{
+                          fontFamily: "Oswald",
+                          fontSize: 14,
+                          fontWeight: "700",
+                          color: washInk,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {d.highF != null ? `${d.highF}°` : "—"}
+                      </Text>
+                      {spacious && d.lowF != null ? (
+                        <Text
+                          style={{
+                            fontFamily: "Oswald",
+                            fontSize: 14,
+                            fontWeight: "500",
+                            color: soft,
+                            opacity: 0.72,
+                            marginTop: -2,
+                            fontVariant: ["tabular-nums"],
+                          }}
+                        >
+                          {`${d.lowF}°`}
+                        </Text>
+                      ) : null}
+                    </View>
+                  ))}
+                </View>
+              ) : null}
 
-            <View style={{ alignItems: "flex-end", marginTop: "auto" }}>
-              <Text testID="wx-updated" style={{ color: soft, ...type.meta }}>
-                Updated {relativeUpdated(data.updatedAt)}
-              </Text>
+              <View style={{ alignItems: "flex-end" }}>
+                <Text testID="wx-updated" style={{ color: soft, ...type.meta }}>
+                  Updated {relativeUpdated(data.updatedAt)}
+                </Text>
+              </View>
             </View>
           </View>
         )}

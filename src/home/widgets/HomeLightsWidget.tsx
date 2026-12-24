@@ -32,24 +32,58 @@ function lightDisplayName(l: HAState): string {
   return l.entity_id.split(".")[1]?.replace(/_/g, " ") ?? l.entity_id;
 }
 
-function LightsEmpty({ onPress }: { onPress: () => void }) {
+function LightsEmpty({ signedOut, onPress }: { signedOut: boolean; onPress: () => void }) {
+  const { colors, accentColor } = useTheme();
+  const amber = colors["color-accent-amber"] ?? accentColor;
   return (
     <Pressable
       testID="homeLights-empty-open"
       accessibilityRole="button"
-      accessibilityLabel="No lights found — open House controls"
+      accessibilityLabel={
+        signedOut
+          ? "Sign in to control lights — open House controls"
+          : "No lights found — open House controls"
+      }
       onPress={() => {
         hapticTap();
         onPress();
       }}
-      style={({ pressed }) => ({ flex: 1, width: "100%", opacity: pressed ? 0.78 : 1 })}
+      style={({ pressed }) => ({
+        flex: 1,
+        width: "100%",
+        justifyContent: "space-between",
+        paddingBottom: 4,
+        opacity: pressed ? 0.78 : 1,
+      })}
     >
       <EmptyState
         flat
-        icon="💡"
-        title="No lights found"
-        style={{ flex: 1, justifyContent: "flex-start", paddingTop: 0 }}
+        icon={signedOut ? "🔐" : "💡"}
+        title={signedOut ? "Sign in for lights" : "No lights found"}
+        body={signedOut ? "Tap your profile above to view & toggle rooms." : undefined}
+        style={{ justifyContent: "flex-start", paddingTop: signedOut ? 2 : 0 }}
       />
+      <View
+        style={{
+          alignSelf: "center",
+          borderRadius: 999,
+          paddingHorizontal: 14,
+          paddingVertical: 5,
+          backgroundColor: mix(amber, "transparent", 14),
+          borderWidth: 1,
+          borderColor: mix(amber, "transparent", 32),
+        }}
+      >
+        <Text
+          style={{
+            color: colors["color-text-primary"],
+            fontSize: TYPOGRAPHY.label.fontSize,
+            fontWeight: "600",
+          }}
+        >
+          Open House →
+        </Text>
+      </View>
     </Pressable>
   );
 }
@@ -58,11 +92,20 @@ function LightsEmpty({ onPress }: { onPress: () => void }) {
  *  with TTL-protected optimistic state; guests/kids tap through to /ha. */
 export function HomeLightsWidget({ shape }: Partial<WallWidgetProps> = {}) {
   const { colors, theme, accentColor } = useTheme();
-  const { role } = useAuth();
+  const { role, hydrated } = useAuth();
   const router = useRouter();
   const toast = useOptionalToast();
   const { states, loaded, error, refresh } = useHAState();
   const [inFlight, setInFlight] = useState<Record<string, boolean>>({});
+  const signedOut = hydrated && role === null;
+
+  const prevRoleRef = React.useRef(role);
+  React.useEffect(() => {
+    if (prevRoleRef.current === null && role !== null) {
+      refresh();
+    }
+    prevRoleRef.current = role;
+  }, [role, refresh]);
 
   const isParent = role === "parent";
   const amber = colors["color-accent-amber"] ?? accentColor;
@@ -121,11 +164,19 @@ export function HomeLightsWidget({ shape }: Partial<WallWidgetProps> = {}) {
     }
   };
 
+  const subtitle =
+    lights.length > 0
+      ? `${on.length} of ${lights.length} active`
+      : signedOut
+        ? "Sign in to control rooms"
+        : "Smart lighting & switches";
+
   return (
     <WidgetFrame
       id="homeLights"
       icon="💡"
       title="Home Lights"
+      description={subtitle}
       onHeaderPress={() => router.push("/ha" as never)}
       headerPressLabel="Open Home controls"
       status={loaded ? (error && states.length === 0 ? "error" : "ready") : "loading"}
@@ -135,9 +186,9 @@ export function HomeLightsWidget({ shape }: Partial<WallWidgetProps> = {}) {
       onRetry={refresh}
     >
       {states.length === 0 && loaded ? (
-        <LightsEmpty onPress={() => router.push("/ha" as never)} />
+        <LightsEmpty signedOut={signedOut} onPress={() => router.push("/ha" as never)} />
       ) : lights.length === 0 ? (
-        <LightsEmpty onPress={() => router.push("/ha" as never)} />
+        <LightsEmpty signedOut={false} onPress={() => router.push("/ha" as never)} />
       ) : (
         <View style={{ flex: 1, justifyContent: "space-between", gap: 6 }}>
           <View style={{ gap: 6 }}>

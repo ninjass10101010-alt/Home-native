@@ -20,7 +20,7 @@ import { classifyFailure, type ReadFailure } from "./data";
 import { WidgetFrame } from "./WidgetFrame";
 import { publishWallStats, publishWallStatsUnknown } from "../wall-stats";
 import { DayLine } from "./DayLine";
-import { wallRowBudget, type WallSpan } from "../widgets";
+import { WallRosterContext, wallRowBudget, type WallShape, type WallSpan } from "../widgets";
 
 /** Snapshot task row per Home-ai src/types/tasks.ts (subset read by the wall). */
 interface WallTask {
@@ -164,22 +164,27 @@ function renderAssigneeAvatar(opts: {
  */
 export function TasksWidget({
   span = 1,
+  shape,
   members = [],
 }: {
   span?: WallSpan;
+  shape?: WallShape;
   members?: readonly TasksRosterMember[];
 }) {
   const { colors, accentColor } = useTheme();
+  const roseTone = colors["color-accent-rose"] ?? accentColor;
   const router = useRouter();
   const toast = useOptionalToast();
   const { member, role, hydrated, pinRequiredFor } = useAuth();
+  const isWide = shape === "2x1";
   const rowBudget = wallRowBudget(span);
+  const contextRoster = React.useContext(WallRosterContext);
   const [cachedRoster, setCachedRoster] = React.useState<TasksRosterMember[]>(() => {
     const syncCached = typeof getCachedMembersSync === "function" ? getCachedMembersSync() : [];
     return syncCached.map((c) => ({ name: c.name, emoji: c.emoji }));
   });
   React.useEffect(() => {
-    if (members.length > 0) return;
+    if (members.length > 0 || contextRoster.length > 0) return;
     let alive = true;
     void readCachedMembers()
       .then((cached) => {
@@ -190,8 +195,9 @@ export function TasksWidget({
     return () => {
       alive = false;
     };
-  }, [members.length]);
-  const rosterMembers = members.length > 0 ? members : cachedRoster;
+  }, [members.length, contextRoster.length]);
+  const rosterMembers =
+    members.length > 0 ? members : contextRoster.length > 0 ? contextRoster : cachedRoster;
   // The CAPABILITY role, never the cached display profile: a stale cached
   // parent must not unlock the approval footer, and a cached profile has no
   // live session to read the family's tasks with.
@@ -444,161 +450,180 @@ export function TasksWidget({
           <EmptyState flat icon="🎉" title="All caught up" body="No pending tasks right now." style={{ flex: 1 }} />
         </Pressable>
       ) : (
-        <View style={{ gap: 8 }}>
+        <View style={{ gap: ((isParent && pendingApprovalCount > 0) || hidden > 0) && (span === 1 || isWide) ? 6 : 8 }}>
           {/* Web page.tsx:942: the bare rose clock band above the rows — the
               same rhythm Today's Events paints with its event markers. */}
-          <DayLine testID="tasks-dayline" tone={colors["color-accent-rose"] ?? accentColor} marginBottom={0} />
-          {visible.map((task) => {
-            // The guest lane paints the chore and WHO it belongs to — nothing
-            // else. The public route carries no points and no approvals, so
-            // there is no point chip and no approval chip to draw (and the
-            // wall must never invent them).
-            if (guest) {
-              return (
-                <ListRow
-                  key={String(task.id)}
-                  testID={`tasks-chore-${task.id}`}
-                  accessibilityLabel={`${readableTitle(task.title)}. Open tasks`}
-                  onPress={openTasks}
-                  style={{ minHeight: 56, paddingVertical: 8, paddingLeft: 18, paddingRight: 10, gap: 10 }}
-                  leading={renderAssigneeAvatar({
-                    taskId: task.id,
-                    assignee: task.assignee,
-                    roster: rosterMembers,
-                    tone: accentColor,
-                    surfaceBg: colors["color-surface-2"],
-                  })}
-                  title={
-                    <Text
-                      numberOfLines={2}
-                      style={{
-                        color: colors["color-text-primary"],
-                        fontSize: TYPOGRAPHY.body.fontSize,
-                        lineHeight: 20,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {readableTitle(task.title)}
-                    </Text>
-                  }
-                  subtitle={task.assignee || undefined}
-                  leftRailColor={accentColor}
-                />
-              );
+          <DayLine testID="tasks-dayline" tone={roseTone} marginBottom={0} />
+          <View
+            style={
+              isWide
+                ? { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", gap: 8 }
+                : { gap: ((isParent && pendingApprovalCount > 0) || hidden > 0) && span === 1 ? 6 : 8 }
             }
-            const points = typeof task.points === "number" ? task.points : 0;
-            const pointsColor =
-              points > 15
-                ? colors["color-accent-rose"] ?? accentColor
-                : points > 10
-                  ? colors["color-accent-amber"] ?? accentColor
-                  : colors["color-accent-mint"] ?? accentColor;
-            const awaiting = !!task.completed && !!task.pendingApproval;
-            const subtitle = [task.assignee, task.due].filter(Boolean).join(" · ");
-            const quickCheck = canQuickComplete(task) ? (
-              <Pressable
-                testID={`tasks-quick-check-${task.id}`}
-                accessibilityRole="button"
-                accessibilityLabel={`Mark ${readableTitle(task.title)} done`}
-                disabled={completingIds.has(Number(task.id))}
-                hitSlop={14}
-                onPress={(e) => {
-                  e?.stopPropagation?.();
-                  void handleQuickComplete(task);
-                }}
-                style={{
-                  width: 36,
-                  height: 36,
-                  borderRadius: 18,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: mix(pointsColor, "transparent", 16),
-                  borderWidth: 1.5,
-                  borderColor: mix(pointsColor, "transparent", 55),
-                  opacity: completingIds.has(Number(task.id)) ? 0.5 : 1,
-                }}
-              >
-                <Text
-                  accessibilityElementsHidden
+          >
+            {visible.map((task) => {
+              const hasFooter = (isParent && pendingApprovalCount > 0) || hidden > 0;
+              const compactForFooter = (hasFooter && span === 1) || isWide;
+              // The guest lane paints the chore and WHO it belongs to — nothing
+              // else. The public route carries no points and no approvals, so
+              // there is no point chip and no approval chip to draw (and the
+              // wall must never invent them).
+              if (guest) {
+                return (
+                  <View key={String(task.id)} style={isWide ? { width: "48.8%" } : undefined}>
+                    <ListRow
+                      testID={`tasks-chore-${task.id}`}
+                      accessibilityLabel={`${readableTitle(task.title)}. Open tasks`}
+                      onPress={openTasks}
+                      style={{
+                        minHeight: compactForFooter ? 48 : 56,
+                        paddingVertical: compactForFooter ? 6 : 8,
+                        paddingLeft: 18,
+                        paddingRight: 10,
+                        gap: 10,
+                        borderColor: mix(roseTone, colors["color-border"] ?? "transparent", 28),
+                      }}
+                      leading={renderAssigneeAvatar({
+                        taskId: task.id,
+                        assignee: task.assignee,
+                        roster: rosterMembers,
+                        tone: roseTone,
+                        surfaceBg: colors["color-surface-2"],
+                      })}
+                      title={
+                        <Text
+                          numberOfLines={compactForFooter ? 1 : 2}
+                          style={{
+                            color: colors["color-text-primary"],
+                            fontSize: TYPOGRAPHY.body.fontSize,
+                            lineHeight: 20,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {readableTitle(task.title)}
+                        </Text>
+                      }
+                      subtitle={task.assignee || undefined}
+                      leftRailColor={roseTone}
+                    />
+                  </View>
+                );
+              }
+              const points = typeof task.points === "number" ? task.points : 0;
+              const pointsColor =
+                points > 15
+                  ? roseTone
+                  : points > 10
+                    ? colors["color-accent-amber"] ?? accentColor
+                    : colors["color-accent-mint"] ?? accentColor;
+              const awaiting = !!task.completed && !!task.pendingApproval;
+              const subtitle = [task.assignee, task.due].filter(Boolean).join(" · ");
+              const quickCheck = canQuickComplete(task) ? (
+                <Pressable
+                  testID={`tasks-quick-check-${task.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Mark ${readableTitle(task.title)} done`}
+                  disabled={completingIds.has(Number(task.id))}
+                  hitSlop={14}
+                  onPress={(e) => {
+                    e?.stopPropagation?.();
+                    void handleQuickComplete(task);
+                  }}
                   style={{
-                    color: colors["color-text-primary"],
-                    fontSize: 16,
-                    fontWeight: "700",
+                    width: 36,
+                    height: 36,
+                    borderRadius: 18,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: mix(pointsColor, "transparent", 16),
+                    borderWidth: 1.5,
+                    borderColor: mix(pointsColor, "transparent", 55),
+                    opacity: completingIds.has(Number(task.id)) ? 0.5 : 1,
                   }}
                 >
-                  {completingIds.has(Number(task.id)) ? "…" : "✓"}
-                </Text>
-              </Pressable>
-            ) : undefined;
-            const avatarLeading = renderAssigneeAvatar({
-              taskId: task.id,
-              assignee: task.assignee,
-              roster: rosterMembers,
-              tone: pointsColor,
-              surfaceBg: colors["color-surface-2"],
-            });
-            return (
-              <ListRow
-                key={String(task.id)}
-                testID={`tasks-row-${task.id}`}
-                accessibilityLabel={`${readableTitle(task.title)}. Open tasks`}
-                onPress={openTasks}
-                style={{
-                  minHeight: 56,
-                  paddingVertical: 8,
-                  paddingLeft: 18,
-                  paddingRight: 10,
-                  gap: 10,
-                  borderColor: mix(pointsColor, colors["color-border"] ?? "transparent", 34),
-                }}
-                leading={quickCheck ?? avatarLeading}
-                title={
                   <Text
-                    numberOfLines={2}
+                    accessibilityElementsHidden
                     style={{
                       color: colors["color-text-primary"],
-                      fontSize: TYPOGRAPHY.body.fontSize,
-                      lineHeight: 20,
-                      fontWeight: "600",
+                      fontSize: 16,
+                      fontWeight: "700",
                     }}
                   >
-                    {readableTitle(task.title)}
+                    {completingIds.has(Number(task.id)) ? "…" : "✓"}
                   </Text>
-                }
-                subtitle={awaiting ? `Waiting for approval${subtitle ? ` · ${subtitle}` : ""}` : subtitle || undefined}
-                leftRailColor={pointsColor}
-                trailing={
-                  awaiting ? (
-                    <Chip as="span" size="sm" tone="warning" label="⏳ approval" />
-                  ) : (
-                    <View
-                      style={{
-                        minHeight: 28,
-                        borderRadius: 999,
-                        paddingHorizontal: 8,
-                        paddingVertical: 3,
-                        backgroundColor: mix(pointsColor, "transparent", 20),
-                        borderWidth: 1,
-                        borderColor: mix(pointsColor, "transparent", 40),
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
+                </Pressable>
+              ) : undefined;
+              const avatarLeading = renderAssigneeAvatar({
+                taskId: task.id,
+                assignee: task.assignee,
+                roster: rosterMembers,
+                tone: pointsColor,
+                surfaceBg: colors["color-surface-2"],
+              });
+              return (
+                <View key={String(task.id)} style={isWide ? { width: "48.8%" } : undefined}>
+                  <ListRow
+                    testID={`tasks-row-${task.id}`}
+                    accessibilityLabel={`${readableTitle(task.title)}. Open tasks`}
+                    onPress={openTasks}
+                    style={{
+                      minHeight: compactForFooter ? 48 : 56,
+                      paddingVertical: compactForFooter ? 6 : 8,
+                      paddingLeft: 18,
+                      paddingRight: 10,
+                      gap: 10,
+                      borderColor: mix(pointsColor, colors["color-border"] ?? "transparent", 34),
+                    }}
+                    leading={quickCheck ?? avatarLeading}
+                    title={
                       <Text
+                        numberOfLines={compactForFooter ? 1 : 2}
                         style={{
                           color: colors["color-text-primary"],
-                          fontSize: TYPOGRAPHY.label.fontSize,
-                          fontWeight: "700",
+                          fontSize: TYPOGRAPHY.body.fontSize,
+                          lineHeight: 20,
+                          fontWeight: "600",
                         }}
                       >
-                        +{points} pts
+                        {readableTitle(task.title)}
                       </Text>
-                    </View>
-                  )
-                }
-              />
-            );
-          })}
+                    }
+                    subtitle={awaiting ? `Waiting for approval${subtitle ? ` · ${subtitle}` : ""}` : subtitle || undefined}
+                    leftRailColor={pointsColor}
+                    trailing={
+                      awaiting ? (
+                        <Chip as="span" size="sm" tone="warning" label="⏳ approval" />
+                      ) : (
+                        <View
+                          style={{
+                            minHeight: 28,
+                            borderRadius: 999,
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            backgroundColor: mix(pointsColor, "transparent", 20),
+                            borderWidth: 1,
+                            borderColor: mix(pointsColor, "transparent", 40),
+                            alignItems: "center",
+                            justifyContent: "center",
+                          }}
+                        >
+                          <Text
+                            style={{
+                              color: colors["color-text-primary"],
+                              fontSize: TYPOGRAPHY.label.fontSize,
+                              fontWeight: "700",
+                            }}
+                          >
+                            +{points} pts
+                          </Text>
+                        </View>
+                      )
+                    }
+                  />
+                </View>
+              );
+            })}
+          </View>
           {/* Web footer parity: a LINK to /tasks, not dead text — the parent's
               approval count and the "+N more" row both open the page that
               resolves them (page.tsx:933-935). The APPROVAL footer is a parent
@@ -609,40 +634,72 @@ export function TasksWidget({
               testID="tasks-approval-footer"
               accessibilityRole="link"
               accessibilityLabel={`${pendingApprovalCount} need approval. Open tasks`}
-              hitSlop={16}
+              hitSlop={12}
               onPress={() => router.push("/tasks")}
-              style={{ minHeight: MIN_TARGET_DP, justifyContent: "center", marginTop: 2 }}
+              style={{
+                minHeight: MIN_TARGET_DP,
+                justifyContent: "center",
+                alignItems: "center",
+                marginTop: span === 1 || isWide ? -10 : 2,
+              }}
             >
-              <Text
+              <View
                 style={{
-                  color: colors["color-text-secondary"],
-                  fontSize: TYPOGRAPHY.label.fontSize,
-                  fontWeight: "600",
-                  textAlign: "center",
+                  borderRadius: 999,
+                  paddingHorizontal: 14,
+                  paddingVertical: 4,
+                  backgroundColor: mix(colors["color-accent-amber"] ?? roseTone, "transparent", 16),
+                  borderWidth: 1,
+                  borderColor: mix(colors["color-accent-amber"] ?? roseTone, "transparent", 36),
                 }}
               >
-                {`${pendingApprovalCount} ${pendingApprovalCount === 1 ? "needs" : "need"} approval →`}
-              </Text>
+                <Text
+                  style={{
+                    color: colors["color-text-primary"],
+                    fontSize: TYPOGRAPHY.label.fontSize,
+                    fontWeight: "600",
+                    textAlign: "center",
+                  }}
+                >
+                  {`${pendingApprovalCount} ${pendingApprovalCount === 1 ? "needs" : "need"} approval →`}
+                </Text>
+              </View>
             </Pressable>
           ) : hidden > 0 ? (
             <Pressable
               testID="tasks-more-footer"
               accessibilityRole="link"
               accessibilityLabel={`${hidden} more tasks. Open tasks`}
-              hitSlop={16}
+              hitSlop={12}
               onPress={() => router.push("/tasks")}
-              style={{ minHeight: MIN_TARGET_DP, justifyContent: "center", marginTop: 2 }}
+              style={{
+                minHeight: MIN_TARGET_DP,
+                justifyContent: "center",
+                alignItems: "center",
+                marginTop: span === 1 || isWide ? -10 : 2,
+              }}
             >
-              <Text
+              <View
                 style={{
-                  color: colors["color-text-secondary"],
-                  fontSize: TYPOGRAPHY.label.fontSize,
-                  fontWeight: "600",
-                  textAlign: "center",
+                  borderRadius: 999,
+                  paddingHorizontal: 14,
+                  paddingVertical: 4,
+                  backgroundColor: mix(roseTone, "transparent", 12),
+                  borderWidth: 1,
+                  borderColor: mix(roseTone, "transparent", 28),
                 }}
               >
-                {`+${hidden} more · See all →`}
-              </Text>
+                <Text
+                  style={{
+                    color: colors["color-text-primary"],
+                    fontSize: TYPOGRAPHY.label.fontSize,
+                    fontWeight: "600",
+                    textAlign: "center",
+                  }}
+                >
+                  {`+${hidden} more · See all →`}
+                </Text>
+              </View>
             </Pressable>
           ) : null}
         </View>

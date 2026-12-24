@@ -1,6 +1,7 @@
 import React from "react";
 import { Pressable, Text, View } from "react-native";
 import { useTheme } from "../../theme/ThemeProvider";
+import { useAuth } from "../../state/AuthProvider";
 import { TYPOGRAPHY } from "../../theme/tokens";
 import { accentInk } from "../../theme/mix";
 import { Chip } from "../../ui/Chip";
@@ -44,20 +45,34 @@ export interface HomeSecurityWidgetProps {
 
 export function HomeSecurityWidget({ onOpenHomeControls }: HomeSecurityWidgetProps = {}) {
   const { colors, accentColor } = useTheme();
+  const { role } = useAuth();
   const router = useRouter();
   const { states, loaded, error, refresh } = useHAState();
+
+  const prevRoleRef = React.useRef(role);
+  React.useEffect(() => {
+    if (prevRoleRef.current === null && role !== null) {
+      refresh();
+    }
+    prevRoleRef.current = role;
+  }, [role, refresh]);
 
   const people = entitiesByDomain(states, "person");
   const home = people.filter((p) => p.state === "home");
   const sensors = openSensors(states);
   const alarm = alarmPanel(states);
   const alarmState = alarm?.state ?? "unavailable";
+  const subtitle =
+    people.length > 0
+      ? `${home.length} home · ${sensors.length === 0 ? "All closed" : `${sensors.length} open`}`
+      : "Presence, doors & alarm";
 
   return (
     <WidgetFrame
       id="homeSecurity"
       icon="🛡️"
       title="Home Security"
+      description={subtitle}
       onHeaderPress={() => {
         if (onOpenHomeControls) onOpenHomeControls();
         else router.push(resolveRoute("/ha", "House") as never);

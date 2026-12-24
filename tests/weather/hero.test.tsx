@@ -118,8 +118,8 @@ describe("WeatherHeroCell (self-fetching wall cell)", () => {
 });
 
 describe("WeatherPoster — the roomy double-height rhythm", () => {
-  it("uses the approved larger type and art scale at span two", () => {
-    const { getByTestId } = render(
+  it("uses the approved larger type and art scale at span two and renders H/L/feels + high/low forecast", () => {
+    const { getByTestId, getByText } = render(
       <WeatherPoster size="cell" span={2} data={SNAPSHOT} />,
       { wrapper: wrap },
     );
@@ -128,6 +128,10 @@ describe("WeatherPoster — the roomy double-height rhythm", () => {
     expect(getByTestId("wx-condition").props.style.fontSize).toBe(20);
     expect(getByTestId("wx-outlook").props.style.fontSize).toBe(16);
     expect(getByTestId("wx-updated").props.style.fontSize).toBe(16);
+    expect(getByTestId("wx-hl-feels")).toBeTruthy();
+    expect(getByText(/H:66° L:45° · Feels like 60°/)).toBeTruthy();
+    expect(getByText("68°")).toBeTruthy();
+    expect(getByText("47°")).toBeTruthy();
   });
 
   it("preserves the compact scale at span one", () => {

@@ -296,7 +296,7 @@ describe("CurrentMealWidget", () => {
     route({ "/api/db/schedules": schedules, "/api/db/meal_plan_entries": { items: [] } });
     const { findByText } = render(<CurrentMealWidget now={now} />, { wrapper: wrap });
     await findByText("No meal planned yet");
-    expect(await findByText("Plan dinner in the Kitchen tab")).toBeTruthy();
+    expect(await findByText("Plan dinner in the Meals tab")).toBeTruthy();
   });
 
   it("guest planned meal without a schedule reads the schedule gate, not the no-schedule hint", async () => {

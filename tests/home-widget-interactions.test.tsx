@@ -427,4 +427,31 @@ describe("LeaderboardWidget and HA widget interactions", () => {
     });
     expect(view.getByText("0 on of 2")).toBeTruthy();
   });
+
+  it("shows honest Sign-in prompt on signed-out HomeLightsWidget/HomeClimateWidget and refreshes upon sign-in", async () => {
+    mockMember = null;
+    mockRole = null;
+    route({ "/api/ha/sync": { success: true, count: 0, states: [] } });
+
+    const lights = render(<HomeLightsWidget />, { wrapper: wrap });
+    expect(await lights.findByText("Sign in for lights")).toBeTruthy();
+    expect(lights.getByText("Sign in to control rooms")).toBeTruthy();
+    expect(lights.queryByText("No lights found")).toBeNull();
+
+    // Signing in transitions role null -> "parent" and triggers an immediate HA refresh.
+    route({
+      "/api/ha/sync": {
+        success: true,
+        count: 1,
+        states: [
+          { entity_id: "light.kitchen", state: "on", attributes: { friendly_name: "Kitchen" }, last_updated: "" },
+        ],
+      },
+    });
+    mockMember = parent;
+    mockRole = "parent";
+    lights.rerender(<HomeLightsWidget />);
+    expect(await lights.findByText("Kitchen")).toBeTruthy();
+    expect(lights.getByText("1 of 1 active")).toBeTruthy();
+  });
 });

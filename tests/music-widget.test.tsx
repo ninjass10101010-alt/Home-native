@@ -4,19 +4,26 @@ jest.mock("@react-native-async-storage/async-storage", () =>
 );
 const mockToggle = jest.fn();
 const mockNext = jest.fn();
+const mockPrev = jest.fn();
 const mockPush = jest.fn();
-let mockState = {
-  current: null as null | { id: string; title: string; artist: string; artworkUrl: string | null; explicit: boolean | null },
+let mockState: {
+  current: null | { id: string; title: string; artist: string; artworkUrl: string | null; explicit: boolean | null; durationSeconds?: number };
+  playing: boolean;
+  duration?: number;
+} = {
+  current: null,
   playing: false,
+  duration: 0,
 };
+let mockPosition = 0;
 /** The role-aware content policy the viewer is under. */
 let mockPolicy: { isParent: boolean; filterOn: boolean; denied: string[] } = { isParent: false, filterOn: true, denied: [] };
 jest.mock("../src/music/playback", () => {
-  const get = () => ({ ...mockState, policy: mockPolicy, toggle: mockToggle, next: mockNext });
+  const get = () => ({ ...mockState, policy: mockPolicy, toggle: mockToggle, next: mockNext, previous: mockPrev });
   return {
     usePlayback: get,
     usePlaybackCore: get,
-    usePlaybackPosition: () => 0,
+    usePlaybackPosition: () => mockPosition,
   };
 });
 function idleCast() {
@@ -63,7 +70,8 @@ const wrap = ({ children }: { children: React.ReactNode }) => <ThemeProvider>{ch
 const resolved = () => renderHook(() => useTheme(), { wrapper: wrap }).result.current;
 
 beforeEach(() => {
-  mockState = { current: null, playing: false };
+  mockState = { current: null, playing: false, duration: 0 };
+  mockPosition = 0;
   mockPolicy = { isParent: false, filterOn: true, denied: [] };
   mockCastState = idleCast();
   jest.clearAllMocks();
@@ -77,7 +85,11 @@ it("shows the idle state and opens the player", () => {
 });
 
 it("shows the current track and toggles playback", () => {
-  mockState = { current: { id: "abc12345678", title: "Song", artist: "Artist", artworkUrl: null, explicit: false }, playing: false };
+  mockState = {
+    current: { id: "abc12345678", title: "Song", artist: "Artist", artworkUrl: null, explicit: false },
+    playing: false,
+    duration: 0,
+  };
   const { getByTestId } = render(<MusicWidget />, { wrapper: wrap });
   expect(getByTestId("music-widget-title").props.children).toBe("Song");
   fireEvent.press(getByTestId("music-widget-play"));
@@ -85,7 +97,11 @@ it("shows the current track and toggles playback", () => {
 });
 
 it("hands next to the provider transport — the path that is cast-safe", () => {
-  mockState = { current: { id: "abc12345678", title: "Song", artist: "Artist", artworkUrl: null, explicit: false }, playing: false };
+  mockState = {
+    current: { id: "abc12345678", title: "Song", artist: "Artist", artworkUrl: null, explicit: false },
+    playing: false,
+    duration: 0,
+  };
   const { getByTestId } = render(<MusicWidget />, { wrapper: wrap });
   fireEvent.press(getByTestId("music-widget-next"));
   expect(mockNext).toHaveBeenCalledTimes(1);
@@ -97,7 +113,7 @@ describe("while casting", () => {
   it("drives the receiver's play/pause — never a local toggle", () => {
     const castPlay = jest.fn(async () => {});
     const castPause = jest.fn(async () => {});
-    mockState = { current: track, playing: false };
+    mockState = { current: track, playing: false, duration: 0 };
     mockCastState = { ...idleCast(), casting: true, target: { id: "tv", name: "Living Room" }, playing: false, play: castPlay, pause: castPause };
     const { getByTestId, getByText, rerender } = render(<MusicWidget />, { wrapper: wrap });
 
@@ -121,7 +137,7 @@ describe("while casting", () => {
 
   it("hands next to the receiver's advance — never the local next", () => {
     const castAdvance = jest.fn(async () => {});
-    mockState = { current: track, playing: false };
+    mockState = { current: track, playing: false, duration: 0 };
     mockCastState = { ...idleCast(), casting: true, target: { id: "tv", name: "Living Room" }, playing: true, advance: castAdvance };
     const { getByTestId } = render(<MusicWidget />, { wrapper: wrap });
 
@@ -139,6 +155,7 @@ describe("while casting", () => {
     mockState = {
       current: { id: "exp11111111", title: "Bad Song", artist: "Artist", artworkUrl: null, explicit: true },
       playing: false,
+      duration: 0,
     };
     mockCastState = { ...idleCast(), casting: true, playing: true, play: castPlay, pause: castPause, advance: castAdvance };
     const hidden = render(<MusicWidget />, { wrapper: wrap });
@@ -154,7 +171,7 @@ describe("while casting", () => {
     expect(mockNext).not.toHaveBeenCalled();
     hidden.unmount();
 
-    mockState = { current: null, playing: false };
+    mockState = { current: null, playing: false, duration: 0 };
     const idle = render(<MusicWidget />, { wrapper: wrap });
     expect(idle.getByTestId("music-widget-play").props.accessibilityState?.disabled).toBe(true);
     expect(idle.getByTestId("music-widget-next").props.accessibilityState?.disabled).toBe(true);
@@ -172,6 +189,7 @@ it("shows a neutral placeholder for a track the viewer may not see", () => {
   mockState = {
     current: { id: "exp11111111", title: "Bad Song", artist: "Artist", artworkUrl: "https://img/bad.jpg", explicit: true },
     playing: false,
+    duration: 0,
   };
   mockPolicy = { isParent: false, filterOn: true, denied: [] };
   const { getByTestId, queryByText, queryByTestId } = render(<MusicWidget />, { wrapper: wrap });
@@ -186,6 +204,7 @@ it("a parent still sees the track on the wall", () => {
   mockState = {
     current: { id: "exp11111111", title: "Bad Song", artist: "Artist", artworkUrl: null, explicit: true },
     playing: false,
+    duration: 0,
   };
   mockPolicy = { isParent: true, filterOn: true, denied: [] };
   const { getByTestId } = render(<MusicWidget />, { wrapper: wrap });
@@ -198,6 +217,7 @@ it("shows no title for a denied track (kid)", () => {
   mockState = {
     current: { id: "den11111111", title: "Till I Collapse", artist: "Eminem", artworkUrl: "https://img/eminem.jpg", explicit: false },
     playing: false,
+    duration: 0,
   };
   mockPolicy = { isParent: false, filterOn: true, denied: ["eminem"] };
   const { getByTestId, queryByText, queryByTestId } = render(<MusicWidget />, { wrapper: wrap });
@@ -216,6 +236,7 @@ it("a parent still sees a denied track on the wall", () => {
   mockState = {
     current: { id: "den11111111", title: "Till I Collapse", artist: "Eminem", artworkUrl: null, explicit: false },
     playing: false,
+    duration: 0,
   };
   mockPolicy = { isParent: true, filterOn: true, denied: ["eminem"] };
   const { getByTestId } = render(<MusicWidget />, { wrapper: wrap });
@@ -226,6 +247,7 @@ it("the deny rule holds even with the explicit filter off", () => {
   mockState = {
     current: { id: "den11111111", title: "Till I Collapse", artist: "Eminem", artworkUrl: null, explicit: false },
     playing: false,
+    duration: 0,
   };
   mockPolicy = { isParent: false, filterOn: false, denied: ["eminem"] };
   const { getByTestId, queryByText } = render(<MusicWidget />, { wrapper: wrap });
@@ -267,7 +289,9 @@ describe("the wall card's geometry", () => {
     mockState = {
       current: { id: "abc12345678", title: "Wide Horizon", artist: "M83", artworkUrl: "https://img/wide.jpg", explicit: false },
       playing: true,
+      duration: 240,
     };
+    mockPosition = 60;
     const { getByTestId, getByText } = render(<MusicWidget span={2} shape="2x1" />, { wrapper: wrap });
     const chipStyle = styleOf(getByTestId("music-widget-art-chip"));
     expect(chipStyle.width).toBe(92);
@@ -275,6 +299,40 @@ describe("the wall card's geometry", () => {
     expect(getByText("Now playing")).toBeTruthy();
     expect(getByTestId("music-widget-title").props.children).toBe("Wide Horizon");
     expect(getByTestId("music-widget-open-link")).toBeTruthy();
+    expect(getByTestId("music-widget-progress", { includeHiddenElements: true })).toBeTruthy();
+
+    fireEvent.press(getByTestId("music-widget-prev"));
+    expect(mockPrev).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders Browse CTA in idle 2x1 wide shape and routes cast previous when casting", () => {
+    const idleWide = render(<MusicWidget span={2} shape="2x1" />, { wrapper: wrap });
+    expect(idleWide.getByTestId("music-widget-browse-cta")).toBeTruthy();
+    fireEvent.press(idleWide.getByTestId("music-widget-browse-cta"));
+    expect(mockPush).toHaveBeenCalledWith("/music");
+    idleWide.unmount();
+
+    const castPrev = jest.fn(async () => {});
+    mockState = {
+      current: { id: "abc12345678", title: "Duelo Song", artist: "Duelo", artworkUrl: null, explicit: false },
+      playing: false,
+      duration: 200,
+    };
+    mockCastState = {
+      ...idleCast(),
+      casting: true,
+      target: { id: "grp", name: "downstairs" },
+      playing: true,
+      position: 50,
+      duration: 200,
+      previous: castPrev,
+    };
+    const castingWide = render(<MusicWidget span={2} shape="2x1" />, { wrapper: wrap });
+    expect(castingWide.getByText("Casting · downstairs")).toBeTruthy();
+    expect(castingWide.getByTestId("music-widget-progress", { includeHiddenElements: true })).toBeTruthy();
+    fireEvent.press(castingWide.getByTestId("music-widget-prev"));
+    expect(castPrev).toHaveBeenCalledTimes(1);
+    expect(mockPrev).not.toHaveBeenCalled();
   });
 
   it("the card's own frame is the shared wall frame", () => {
