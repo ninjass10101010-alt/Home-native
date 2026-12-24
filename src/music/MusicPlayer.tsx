@@ -17,6 +17,7 @@ import {
   search as engineSearch,
 } from "../../modules/youtube-engine";
 import { useTheme } from "../theme/ThemeProvider";
+import { consumePendingHolidayMusicQuery } from "../theme/holidayTheme";
 import { useAuth } from "../state/AuthProvider";
 import { hapticTap } from "../theme/haptics";
 import { mix } from "../theme/mix";
@@ -163,7 +164,9 @@ export function MusicPlayer() {
   const cast = useCast();
   const casting = cast.casting;
 
-  const [query, setQuery] = React.useState("");
+  const [initialHolidayQuery] = React.useState(() => consumePendingHolidayMusicQuery());
+
+  const [query, setQuery] = React.useState(() => initialHolidayQuery ?? "");
   const [tracks, setTracks] = React.useState<MediaTrack[]>([]);
   const [explicitKnown, setExplicitKnown] = React.useState(true);
   const [topArtist, setTopArtist] = React.useState<MusicArtistSummary | null>(null);
@@ -178,7 +181,7 @@ export function MusicPlayer() {
   const [searchError, setSearchError] = React.useState<string | null>(null);
   const [mode, setMode] = React.useState<Mode>("stage");
   const [lyricsFor, setLyricsFor] = React.useState<{ id: string; lines: LyricLine[] | null } | null>(null);
-  const [searchOpen, setSearchOpen] = React.useState(false);
+  const [searchOpen, setSearchOpen] = React.useState(() => Boolean(initialHolidayQuery));
 
   const [denyOpen, setDenyOpen] = React.useState(false);
   const [denyTerm, setDenyTerm] = React.useState("");
@@ -863,6 +866,16 @@ export function MusicPlayer() {
   const search = async () => {
     await runSearch(query, { saveRecent: true, markSubmitted: true });
   };
+
+  const launchedHolidayQueryRef = React.useRef(false);
+  React.useEffect(() => {
+    if (!initialHolidayQuery || launchedHolidayQueryRef.current) return;
+    launchedHolidayQueryRef.current = true;
+    const timer = setTimeout(() => {
+      void runSearch(initialHolidayQuery, { saveRecent: false, markSubmitted: true });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [initialHolidayQuery, runSearch]);
 
   const handleClearSearch = () => {
     if (liveSearchTimerRef.current) {

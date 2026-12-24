@@ -9,8 +9,10 @@ import { ConditionIcon, MonsterDigit } from "../weather/art";
 import { conditionCode } from "../weather/conditions";
 import { isBlackoutActiveNow, isScreensaverDueNow, useScreensaverPrefs } from "../home/idle";
 import { charactersForFranchise, useCharacterTheme } from "../theme/characterTheme";
+import { useHolidayTheme } from "../theme/holidayTheme";
 import { useIsInsideWallStage } from "../theme/Screen";
 import { CharacterEmblem } from "../ui/CelebrationOverlay";
+import { HolidayGarlandBackdrop } from "../ui/HolidayDecor";
 
 /**
  * The wall's ambient idle board (WS-8) — RN port of Home-ai's
@@ -98,6 +100,7 @@ export function Screensaver({ onExit }: ScreensaverProps) {
   const [lastTouch, setLastTouch] = React.useState(() => Date.now());
   const [prefs] = useScreensaverPrefs();
   const [characterPrefs] = useCharacterTheme();
+  const holiday = useHolidayTheme(now);
   const blackout = isBlackoutActiveNow(prefs, now);
   const spotlightPool = charactersForFranchise(characterPrefs.franchise);
   const spotlight =
@@ -245,9 +248,32 @@ export function Screensaver({ onExit }: ScreensaverProps) {
           </View>
         ) : (
           <Animated.View testID="ss-content" collapsable={false} style={[{ flex: 1 }, dimAnimStyle]}>
+          {holiday.active ? (
+            <View
+              pointerEvents="none"
+              style={{ position: "absolute", top: -40, left: -40, right: -40, height: 310 }}
+            >
+              <HolidayGarlandBackdrop variant="screensaver" forceDark testID="ss-holiday-garland" />
+            </View>
+          ) : null}
           {/* header: clock + date (left), weather (right), stale dot (corner) */}
-          <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between" }}>
+          <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", marginTop: holiday.active ? 26 : 0 }}>
             <View>
+              {holiday.active ? (
+                <Text
+                  testID="ss-holiday-kicker"
+                  style={{
+                    color: D["color-accent-ink-rose"],
+                    fontSize: 20,
+                    lineHeight: 26,
+                    fontWeight: "800",
+                    letterSpacing: 3.2,
+                    marginBottom: 6,
+                  }}
+                >
+                  {`✦ ${holiday.copy.eyebrowTag}`}
+                </Text>
+              ) : null}
               <Text
                 testID="ss-clock"
                 style={[

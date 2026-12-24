@@ -16,6 +16,7 @@ import {
   resolveCharacterForMember,
   useCharacterTheme,
 } from "../theme/characterTheme";
+import { useHolidayTheme, type HolidayThemeMode } from "../theme/holidayTheme";
 import { CelebrationOverlay, CharacterEmblem, CHARACTER_MOTION_SPECS, type CelebrationEvent } from "../ui/CelebrationOverlay";
 import { useAuth, type CapabilityRole } from "../state/AuthProvider";
 import { useLocalSearchParams } from "expo-router";
@@ -920,6 +921,7 @@ function AppearanceSection() {
   const { member, role } = useAuth();
   const [screensaverPrefs, setScreensaverPrefs] = useScreensaverPrefs();
   const [characterPrefs, setCharacterPrefs] = useCharacterTheme();
+  const holiday = useHolidayTheme();
   const [previewEvent, setPreviewEvent] = useState<CelebrationEvent | null>(null);
 
   const [rosterNames, setRosterNames] = useState<string[]>(["Aurora", "Alex", "Rebecca (Mom)"]);
@@ -987,6 +989,41 @@ function AppearanceSection() {
           description="Bolder colors for easier reading"
           testID="settings-boost-toggle"
         />
+        <View
+          testID="settings-holiday-theme-row"
+          style={{ gap: 10 }}
+        >
+          <View>
+            <Text style={{ color: colors["color-text-primary"], fontSize: TYPOGRAPHY.body.fontSize, fontWeight: "600" }}>
+              Holiday theme
+            </Text>
+            <Text style={{ color: colors["color-text-muted"], fontSize: TYPOGRAPHY.label.fontSize, marginTop: 2 }}>
+              {holiday.mode === "auto"
+                ? "Automatic during Christmas week (Dec 20 – Dec 26)"
+                : holiday.mode === "on"
+                ? "Christmas garland, Noel plaque & frost active on the wall"
+                : "Off — standard everyday dashboard"}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            {(
+              [
+                { id: "auto", label: "Auto (Dec 20–26)" },
+                { id: "on", label: "On 🎄" },
+                { id: "off", label: "Off" },
+              ] as const satisfies readonly { id: HolidayThemeMode; label: string }[]
+            ).map((opt) => (
+              <Chip
+                key={opt.id}
+                testID={`settings-holiday-chip-${opt.id}`}
+                label={opt.label}
+                tone={holiday.mode === opt.id ? "accent" : "neutral"}
+                selected={holiday.mode === opt.id}
+                onPress={() => holiday.setMode(opt.id)}
+              />
+            ))}
+          </View>
+        </View>
         <Toggle
           value={screensaverPrefs.mode !== "off"}
           onChange={(on) =>

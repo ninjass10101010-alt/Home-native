@@ -24,6 +24,24 @@ export interface FamilyMix {
  */
 export const MUSIC_STATIONS: readonly MusicStation[] = [
   {
+    id: "christmas-classics",
+    title: "Christmas Classics",
+    subtitle: "Mariah, Bublé & Holiday Hits",
+    emoji: "🎄",
+    query: "christmas classics family holiday hits mix",
+    badge: "Holiday",
+    category: "family",
+  },
+  {
+    id: "navidad-latina",
+    title: "Navidad Latina",
+    subtitle: "Villancicos, Cumbias & Fiesta",
+    emoji: "🌟",
+    query: "musica navideña clasicos navidad latina cumbias",
+    badge: "Nochebuena",
+    category: "family",
+  },
+  {
     id: "reggaeton-fuego",
     title: "Reggaeton Fuego",
     subtitle: "Bad Bunny, Feid & Karol G",
@@ -172,6 +190,13 @@ export const MUSIC_STATIONS: readonly MusicStation[] = [
  * Pre-configured household mixes for the Family Library.
  */
 export const FAMILY_MIXES: readonly FamilyMix[] = [
+  {
+    id: "navidad-familia",
+    title: "Navidad en Familia",
+    description: "Clásicos navideños, villancicos y alegría para hoy",
+    emoji: "🎄",
+    query: "christmas classics and navidad en familia mix",
+  },
   {
     id: "cumbias-fiesta",
     title: "Fiesta de Cumbias",

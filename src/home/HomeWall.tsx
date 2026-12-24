@@ -5,6 +5,8 @@ import { AccentScope, useTheme } from "../theme/ThemeProvider";
 import { ACCENTS, FONTS, RADII, TYPOGRAPHY } from "../theme/tokens";
 import { useKidCharacter, type KidCharacterSkin } from "../theme/kidCharacter";
 import { CharacterMotifBackdrop, KidCharacterHero } from "../ui/characters/KidCharacterTheme";
+import { queuePendingHolidayMusicQuery, useHolidayTheme } from "../theme/holidayTheme";
+import { HolidayCardFrostTrim, HolidayGarlandBackdrop, HolidayHeroCard } from "../ui/HolidayDecor";
 import { Material } from "../theme/Material";
 import { SPECULAR_AT } from "../theme/materials";
 import { mix } from "../theme/mix";
@@ -358,6 +360,8 @@ function HomeWallInner({
     return () => clearInterval(id);
   }, [greetingNow]);
   const now = greetingNow ?? clock;
+  const holiday = useHolidayTheme(now);
+  const holidayActive = holiday.active;
   const greeting = greetingFor(now.getHours());
   const day = now.toLocaleDateString("en-US", { weekday: "short" }).toUpperCase();
   const date = now.toLocaleDateString("en-US", { month: "short", day: "numeric" }).toUpperCase();
@@ -472,6 +476,7 @@ function HomeWallInner({
           testID="home-character-backdrop"
         />
       ) : null}
+      {holidayActive ? <HolidayGarlandBackdrop signedOut={signedOut} /> : null}
       {/* Emergency shield: 64dp, top-right of the wall — the web's fixed
           Emergency button, 16px in from the corner. Top band (0..88px) stays
           clear for the full-size MusicIsland centered at top: 8. */}
@@ -535,6 +540,17 @@ function HomeWallInner({
               }}
             >
               {day} · {date}
+              {holidayActive ? (
+                <Text
+                  testID="holiday-eyebrow-tag"
+                  style={{
+                    color: colors["color-accent-ink-rose"] ?? accentColor,
+                    fontWeight: "800",
+                  }}
+                >
+                  {`  ✦  ${holiday.copy.eyebrowTag}`}
+                </Text>
+              ) : null}
             </Text>
 
             <Text numberOfLines={1} style={greetingStyle}>
@@ -546,7 +562,17 @@ function HomeWallInner({
                     lineHeight caps inherited children at the platform default
                     (~65 at 54sp), and the card height budget depends on this
                     line measuring 58. */}
-                <Text style={{ color: accentColor, lineHeight: 58 }}>{familyName}</Text>
+                <Text
+                  style={{
+                    color:
+                      holidayActive && !kidSkin
+                        ? (colors["color-accent-rose"] ?? accentColor)
+                        : accentColor,
+                    lineHeight: 58,
+                  }}
+                >
+                  {familyName}
+                </Text>
               </Text>
               <Text
                 numberOfLines={1}
@@ -566,7 +592,17 @@ function HomeWallInner({
             </View>
           </View>
 
-          {kidSkin ? <KidCharacterHero skin={kidSkin} compact /> : null}
+          {kidSkin ? (
+            <KidCharacterHero skin={kidSkin} compact />
+          ) : holidayActive ? (
+            <HolidayHeroCard
+              copy={holiday.copy}
+              onPress={() => {
+                queuePendingHolidayMusicQuery("christmas classics family holiday hits mix");
+                router.push("/music" as never);
+              }}
+            />
+          ) : null}
 
           {onOpenMore ? (
             <View style={{ marginBottom: 8, flexDirection: "row", alignItems: "center", gap: 10 }}>
@@ -634,6 +670,7 @@ function HomeWallInner({
                       padding: isFullBleed ? 0 : 14,
                     }}
                   >
+                    {holidayActive && !isFullBleed ? <HolidayCardFrostTrim /> : null}
                     {Cell ? <Cell span={span} shape={shape} /> : <WidgetPlaceholder def={def} />}
                   </Material>
                 </View>
